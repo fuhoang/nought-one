@@ -1,13 +1,18 @@
 <?php
 
+use App\Http\Controllers\Api\V1\CardAnalyticsController;
 use App\Http\Controllers\Api\V1\CardAssetController;
 use App\Http\Controllers\Api\V1\CardController;
 use App\Http\Controllers\Api\V1\CardLinkController;
 use App\Http\Controllers\Api\V1\PublicCardAssetController;
 use App\Http\Controllers\Api\V1\PublicCardController;
+use App\Http\Controllers\Api\V1\PublicCardEventController;
 use App\Http\Middleware\EnsureCurrentSession;
+use App\Http\Middleware\ThrottleCardEvents;
+use App\Http\Middleware\ValidateAnalyticsRequest;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
+use Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful;
 
 // Route::get('/user', function (Request $request) {
 //     return $request->user();
@@ -34,6 +39,12 @@ Route::prefix('v1')->group(function () {
 });
 
 Route::prefix('v1')->name('api.v1.')->group(function () {
+    Route::post('/public/cards/{slug}/events', PublicCardEventController::class)
+        ->withoutMiddleware(EnsureFrontendRequestsAreStateful::class)
+        ->middleware([ValidateAnalyticsRequest::class, ThrottleCardEvents::class])
+        ->where('slug', '[a-z0-9]+(?:-[a-z0-9]+)*')
+        ->name('public.cards.events.store');
+
     Route::get('/public/cards/{slug}/assets/{asset}', PublicCardAssetController::class)->whereUuid('asset')->name('public.cards.assets.content');
     Route::get('/public/cards/{slug}', PublicCardController::class)->name('public.cards.show');
 
@@ -55,6 +66,7 @@ Route::prefix('v1')->name('api.v1.')->group(function () {
 
         Route::get('/cards', [CardController::class, 'index'])->name('cards.index');
         Route::post('/cards', [CardController::class, 'store'])->name('cards.store');
+        Route::get('/cards/{card}/analytics', CardAnalyticsController::class)->whereUuid('card')->name('cards.analytics');
         Route::get('/cards/{card}', [CardController::class, 'show'])->whereUuid('card')->name('cards.show');
         Route::patch('/cards/{card}', [CardController::class, 'update'])->whereUuid('card')->name('cards.update');
         Route::delete('/cards/{card}', [CardController::class, 'destroy'])->whereUuid('card')->name('cards.destroy');

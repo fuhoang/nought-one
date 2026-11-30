@@ -28,7 +28,7 @@ return Application::configure(basePath: dirname(__DIR__))
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->respond(function (Response $response): Response {
-            if (request()->is('forgot-password', 'reset-password', 'email/*')) {
+            if (request()->is('forgot-password', 'reset-password', 'email/*', 'api/v1/cards/*/analytics')) {
                 $response->headers->set('Cache-Control', 'private, no-store');
             }
 
