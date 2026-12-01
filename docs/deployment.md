@@ -309,3 +309,155 @@ deployment, domain/TLS, Resend, R2 and regression checks are recorded in
 [production verification](production-verification.md). Backups/restoration and
 monitoring remain deferred; optional manual image publication is not implied by
 successful GitHub-source deployments.
+
+
+## Basic analytics — local implementation (steps 1–4)
+
+This is an incremental implementation, not a deployed feature. Collection, owner
+reporting, retention cleanup, public browser tracking and the owner dashboard are
+implemented locally. Staging verification and deployment remain pending.
+
+`POST /api/v1/public/cards/{slug}/events` accepts JSON containing only
+`event_type: "view"` or `event_type: "link_click"`. It returns 204 for a recorded
+event. Source (`web`), card identity and timestamps are server controlled. The
+card must still be published; clicks additionally require at least one visible
+Elsewhere link. Aggregate collection cannot prove which link was activated.
+Card row locking serializes collection against publication updates and deletion.
+Existing public GET responses remain unchanged and do not record events.
+
+The endpoint alone excludes Sanctum's stateful middleware. It neither reads a
+visitor session nor creates session/CSRF cookies. All other authenticated routes
+retain their existing middleware. Clients must send `credentials: "omit"`, JSON,
+and the browser's Origin header. The origin must exactly match an entry in
+`CORS_ALLOWED_ORIGINS`; missing or unlisted origins receive 403, non-JSON requests
+415, oversized bodies (over 1024 bytes) 413, and invalid payloads 422. Invalid
+publication/missing cards return 404. These checks are browser abuse barriers,
+not authentication: scripts can forge Origin and events.
+
+Rate limits are configured in `apps/api/config/analytics.php`:
+
+| Variable | Default | Scope |
+| --- | --- | --- |
+| `ANALYTICS_EVENTS_PER_IP_PER_MINUTE` | 60 | All collector requests per client IP |
+| `ANALYTICS_EVENTS_PER_CARD_IP_PER_MINUTE` | 20 | Collector requests per client IP and card slug |
+
+Limits have 60-second windows and return 429 with Retry-After. The same limits
+cover views and clicks. Shared networks share a budget; distributed abuse can
+still inflate counts. These are approximate activity counts, not unique visitors.
+No queue, Redis, analytics provider or additional service is required.
+
+Rate-limit keys use an APP_KEY-keyed HMAC of the resolved client IP; raw addresses
+are not written to event rows or limiter keys. This is pseudonymous abuse data,
+not a visitor identity. Card slugs are also hashed in limiter keys. Counters and
+timers use the dedicated `analytics` cache store backed by the existing PostgreSQL
+cache table and `DB_CACHE_CONNECTION`/`DB_CACHE_TABLE`, with the reserved prefix
+`analytics-events:`. Existing authentication/cache settings are unchanged.
+Expiry is logical after 60 seconds; `analytics:cleanup` physically removes only
+expired rows with that prefix. With a healthy five-minute scheduler and no batch
+backlog, rows normally disappear within about six minutes of creation. Scheduler
+outages/backlogs extend physical retention; this is not a hard six-minute guarantee.
+Infrastructure request logs have a separate policy and may contain addresses.
+
+The existing `TRUSTED_PROXIES` configuration controls client IP resolution.
+Forwarded addresses are honored only from configured trusted proxies; do not
+expand trust for analytics. Verify Railway's actual proxy chain before release:
+under-trusting combines visitors under a proxy address, while trusting arbitrary
+senders lets clients spoof addresses and bypass limits. Unit/feature tests cover
+trusted and untrusted forwarding; they do not verify live proxy configuration.
+
+
+### Owner reports and UTC retention
+
+`GET /api/v1/cards/{card}/analytics?days=7|30` requires the existing authenticated,
+current owner session. Omitted `days` defaults to 7; other periods are rejected.
+Reports remain available when a card is unpublished. Unknown/other-owner/deleted
+cards return 404, guests/revoked sessions 401, and invalid periods 422. Successful
+reports and error responses use `Cache-Control: private, no-store`.
+
+The `data` response contains `card_id`, `period` (`days`, `timezone: UTC`, inclusive
+`from` and `to` dates), `totals` (`views`, `link_clicks`) and ascending `daily`
+entries (`date`, `views`, `link_clicks`). Totals are for the selected period, not
+lifetime totals. PostgreSQL performs daily aggregation; PHP zero-fills at most
+30 dates and sums those aggregated counts. Only supported event types count.
+The timestamp columns store UTC values without a timezone; retain the application's
+existing UTC timestamp convention. Public API response contracts are unchanged.
+
+Retention keeps today in UTC plus the previous 29 complete UTC calendar days.
+For example, on 26 November 2026, retain events from 28 October 00:00:00 UTC
+inclusive; delete only earlier timestamps. Reports filter this boundary even if
+a cleanup run is delayed. Historical analytics are limited to this retained period.
+
+After approved deployment, the existing production scheduler will run
+`analytics:cleanup` every five minutes,
+with overlap and single-server guards. No staging scheduler is added. The command
+captures fixed cutoffs, deletes in batches, rechecks cache expiry before deletion,
+and is safe to rerun after an interrupted/partially completed execution. Defaults
+are 1000 rows per batch, up to 100 batches each for events and cache rows. Reaching
+the budget with rows remaining exits nonzero and requests another run. Failures
+propagate as command failures rather than being silently marked successful.
+
+After deployment is explicitly approved, staging verification should first use:
+
+```sh
+php artisan analytics:cleanup --dry-run
+```
+
+Inspect the cutoff/counts before authorizing actual cleanup. Test synthetic
+retention fixtures only in the isolated local database; do not modify real cards
+or inject old events into live data. The manual staging cleanup command is:
+
+```sh
+php artisan analytics:cleanup --batch-size=1000 --max-batches=100
+```
+
+The new additive `(created_at, id)` index supports bounded event pruning. The
+existing `(card_id, event_type, created_at)` index supports report filtering.
+Index creation can briefly lock writes; assess table size before the approved
+migration deployment. No migrations or cleanup have been run on staging/production.
+
+
+### Public browser tracking
+
+Only the published public-card component mounts the tracker. A view is attempted
+once after hydration when the document becomes visible; repeated visibility
+changes or rerenders do not send another view. Reloads create a new attempt.
+Metadata reads, server rendering, prefetching, QR/vCard/image requests, unavailable
+screens and editor previews do not mount tracking. Owner visits count without
+sending authentication cookies.
+
+Only marked Elsewhere anchors generate aggregate link activations. Ordinary
+mouse clicks, Enter activation, modified clicks and middle-clicks preserve native
+anchor navigation; email, phone, profile Website and share/download controls are
+not tracked. Context-menu "open link" actions are not observable as activations.
+
+The small JSON request uses the server-configured public `API_BASE_URL`,
+`credentials: omit`, no referrer, no caching, keepalive and a five-second timeout.
+Requests are never awaited by navigation, retried or surfaced as visitor errors.
+Do not use sendBeacon or the authenticated browser API helper, since the collector
+must not send credentials or create a CSRF session. JavaScript blocking, transport
+failures and browser delivery limits can lose events; these are approximate counts.
+Stale open pages can attempt requests after unpublishing, but the backend rejects
+them. The unavailable-page HTTP 200 backlog does not affect collection eligibility.
+
+Isolated Playwright servers raise analytics rate limits because all fixtures share
+localhost. PHPUnit verifies the configured production rate-limit behavior. The
+higher browser-test limits are applied only after the E2E environment/database
+guard and are never part of production configuration.
+
+
+### Owner analytics dashboard
+
+Each dashboard card has a View analytics link, including unpublished cards.
+`/dashboard/cards/{id}/analytics` offers keyboard-operable 7/30-day radio controls,
+selected-period totals and an accessible daily table. All dates are explicitly
+UTC and include today. Empty states explain publishing/sharing; unpublished cards
+retain their history. Counts are snapshots fetched when entering or changing the
+period; there is no polling or unique-visitor claim.
+
+The page reuses the existing session hook and authenticated API helper. Laravel
+remains the ownership authority for both card metadata and reports. Session/account
+changes unmount private report state; period changes clear the previous report
+and abort stale requests. Failed loads retain the chosen period and offer retry.
+A revoked session clears results and offers sign-in; missing/other-owner cards show
+an unavailable state without card data. Dashboard routes inherit noindex metadata.
+No public API contract, dependency or infrastructure component was added.

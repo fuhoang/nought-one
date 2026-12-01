@@ -66,6 +66,7 @@ function CardDashboard({ origin, user, recheck }: { origin: string; user: User; 
           <h2>{card.display_name}</h2><p className="dashboard-role">{[card.job_title, card.company].filter(Boolean).join(' · ') || 'Digital business card'}</p>
           <p className="dashboard-slug">/c/{card.slug}</p>
           <a className="button button-secondary edit-card-link" href={`/dashboard/cards/${card.id}/edit`}>Edit card<span className="sr-only"> for {card.display_name}</span></a>
+          <Link className="card-public-link" href={`/dashboard/cards/${card.id}/analytics`} prefetch={false}>View analytics<span className="sr-only"> for {card.display_name}</span></Link>
           {card.is_published ? <Link className="card-public-link" href={`/c/${encodeURIComponent(card.slug)}`} prefetch={false}>View public card <span aria-hidden="true">↗</span><span className="sr-only"> for {card.display_name}</span></Link> : <p className="card-private-note">Only visible to you</p>}
         </li>)}</ul>
         <nav className="dashboard-pagination" aria-label="Card pages"><button className="button button-secondary" disabled={page <= 1} onClick={() => load(page - 1)}>Previous</button><p role="status">Page {result.meta.current_page} of {result.meta.last_page}</p><button className="button button-secondary" disabled={page >= result.meta.last_page} onClick={() => load(page + 1)}>Next</button></nav></>}
