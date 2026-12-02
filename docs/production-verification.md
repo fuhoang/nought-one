@@ -233,7 +233,8 @@ in the local Downloads folder. Backups and monitoring remain deferred.
 
 ## Remaining roadmap
 
-Status reviewed 24 November 2026. PRs #17–#22 promoted the background-job report,
+Status updated 2 December 2026; analytics release evidence is recorded below.
+PRs #17–#22 promoted the background-job report,
 editor regression/slug changes and frontend security updates through `develop`
 to `main`. Documentation and Git maintenance were promoted through PRs #23–#24.
 
@@ -245,6 +246,7 @@ to `main`. Documentation and Git maintenance were promoted through PRs #23–#24
 | Frontend security update | Merged: Next.js 16.4.6, patched minimatch path; 74 browser tests passed, runtime audit clear at last check |
 | Development dependency advisory | Closed: picomatch advisory withdrawn as not a security issue; full npm audit reported zero vulnerabilities on 24 November |
 | Rollback rehearsal | Staging API rollback/restoration passed on 17 November; previous frontend image redeployment/restoration and authenticated continuity passed on 23 November (details below) |
+| Basic analytics | Deployed and verified on staging and production on 2 December; reporting, tracking, rate limits and cache cleanup passed. See the release verification below for limits. |
 | Unavailable public page HTTP status | Separate backlog: live customization checks found the unavailable screen returns HTTP 200, with no card details; API/vCard/QR return 404. Not part of analytics; collection must rely on published-card checks, never page HTTP status alone. |
 | Backups/PITR and isolated restoration | Deferred by owner; not enabled or claimed verified |
 | External uptime monitoring | Deferred by owner; provider and alerts not configured |
@@ -299,3 +301,83 @@ because this follow-up changes documentation only.
 
 The remaining operational tasks are backups/PITR with isolated restoration and
 external uptime monitoring, both still deferred by the owner.
+
+
+## Basic analytics release verification — 2 December 2026
+
+Released through [PR #33](https://github.com/fuhoang/nought-one/pull/33) into
+`develop` (`0a47341`) and [PR #34](https://github.com/fuhoang/nought-one/pull/34)
+into `main` (`6d8ed6b`). Production web, API, worker and scheduler deployments
+reported success at `6d8ed6b`; PostgreSQL was healthy and API readiness returned
+200. The additive analytics pruning index migration was confirmed applied in
+both environments. Staging API pre-deploy migration configuration was corrected
+and verified before promotion.
+
+### Functional and access checks
+
+Staging checks ran on 1–2 December; production checks ran on 2 December. Each
+used an owner-approved browser session and a disposable QA card. Existing cards
+were untouched and both QA cards were deleted after testing. No credentials or
+browser storage state were saved.
+
+| Check | Result |
+| --- | --- |
+| Public view and visible Elsewhere activation | Both environments recorded one view and one aggregate click; normal link navigation opened the destination. |
+| Repeat public visit | Totals increased to two views and one click. Reload counting was exercised in staging; a second public navigation was exercised in production. |
+| UTC periods | 7-day and 30-day reports included today and zero-filled inactive dates. On 2 December, starts were 26 November and 3 November respectively. |
+| Hidden Elsewhere link | Collection returned 422 when no visible Elsewhere link remained; no collector session cookie was set. |
+| Unpublished card | Owner history remained accessible at two views / one click; new view collection returned 404 without a session cookie. |
+| Deleted QA card | New view collection returned 404 without a session cookie; the existing owner card remained on the dashboard. |
+| Anonymous owner report | Returned 401 with private, no-store cache control. The authenticated route retains normal session middleware; its anonymous response can set a session cookie. |
+| Invalid collector requests | Staging confirmed disallowed Origin 403, invalid payload 422 and missing card 404, without visitor cookies. |
+
+### Rate limits and trusted proxies
+
+Both environments returned 429 at the 21st per-card request and after the global
+60-request budget was consumed within the window. Tests used nonexistent QA
+slugs, so those requests created no card events. Retry-After was present. Forged
+`X-Forwarded-For`, `X-Real-IP`, `Forwarded` and `CF-Connecting-IP` headers did not
+bypass the tested public-ingress limits. Staging also confirmed recovery after
+the window expired.
+
+Staging initially resolved inconsistent proxy addresses. With explicit owner
+approval, `TRUSTED_PROXIES=*` was set and the checks were repeated successfully.
+Production already used wildcard trust; no production proxy change was needed.
+The production API had no TCP proxy configured. These tests cover the current
+public Railway HTTPS ingress, not every possible internal or direct path. See
+[proxy trust and temporary limiter storage](deployment.md#basic-analytics).
+
+### Retention execution
+
+- The dry-run cutoff on 2 December was **3 November 2026 00:00:00 UTC**, inclusive.
+- Manual staging cleanup removed 156 expired analytics cache rows; the follow-up
+  dry run reported zero expired events and zero expired analytics cache rows.
+  No staging scheduler service was added.
+- Production listed analytics cleanup every five minutes. Scheduler logs showed
+  `analytics:cleanup` completed successfully at **19:45 UTC**. A dry run before
+  that execution showed 86 expired analytics cache rows; a later check showed
+  four expired rows after additional QA requests. This confirms automatic cleanup
+  ran and reduced the backlog, not that the continuously used cache stays empty.
+- Neither environment contained expired events. Live old-event deletion was not
+  exercised, and no synthetic old events were inserted into live databases.
+  Calendar-boundary pruning and batching remain covered by automated tests.
+
+### Automated coverage and limitations
+
+The implementation validation recorded **291 PHPUnit tests / 1,702 assertions**,
+**114 desktop/mobile browser tests**, frontend lint, TypeScript checks and a
+production build passing. Required API, Web and Container integration CI checks
+passed before release. These are the release validation results, not tests rerun
+for this documentation-only closeout.
+
+Live smoke checks do not repeat the full automated accessibility, mobile,
+cross-owner, failure-injection or retention-boundary matrix. Counts remain
+approximate: reloads and owner visits count; transport failures can lose events,
+and distributed clients can inflate them. Reporting is aggregate and limited to
+30 UTC calendar days, not unique visitors or lifetime totals.
+
+The unavailable public page returning HTTP 200 remains a separate backlog item;
+the collector independently rejects unavailable cards. PostgreSQL backups/PITR
+and external monitoring remain explicitly deferred. No new infrastructure,
+production configuration changes or real-card edits were needed for this
+production verification.

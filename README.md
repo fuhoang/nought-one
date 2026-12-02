@@ -13,6 +13,7 @@ monochrome interface that works on desktop and mobile.
 - Private avatar and logo uploads with failure-safe replacement.
 - Public card pages at `/c/<slug>`, QR sharing and downloadable vCard contacts.
 - SEO and Open Graph metadata for published cards.
+- Owner-only analytics with card views, aggregate Elsewhere clicks and 7/30-day UTC reports.
 - Unsaved-change protection, keyboard interactions and accessible error feedback.
 
 Unpublished cards and their private images are unavailable through public
