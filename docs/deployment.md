@@ -311,11 +311,12 @@ monitoring remain deferred; optional manual image publication is not implied by
 successful GitHub-source deployments.
 
 
-## Basic analytics — local implementation (steps 1–4)
+## Basic analytics
 
-This is an incremental implementation, not a deployed feature. Collection, owner
-reporting, retention cleanup, public browser tracking and the owner dashboard are
-implemented locally. Staging verification and deployment remain pending.
+Collection, owner reporting, retention cleanup, public browser tracking and the
+owner dashboard are deployed and verified on staging and production as of
+2 December 2026. Production release `6d8ed6b` was promoted through PR #34. See the
+[verification results and limitations](production-verification.md#basic-analytics-release-verification--2-december-2026).
 
 `POST /api/v1/public/cards/{slug}/events` accepts JSON containing only
 `event_type: "view"` or `event_type: "link_click"`. It returns 204 for a recorded
@@ -359,11 +360,17 @@ outages/backlogs extend physical retention; this is not a hard six-minute guaran
 Infrastructure request logs have a separate policy and may contain addresses.
 
 The existing `TRUSTED_PROXIES` configuration controls client IP resolution.
-Forwarded addresses are honored only from configured trusted proxies; do not
-expand trust for analytics. Verify Railway's actual proxy chain before release:
-under-trusting combines visitors under a proxy address, while trusting arbitrary
-senders lets clients spoof addresses and bypass limits. Unit/feature tests cover
-trusted and untrusted forwarding; they do not verify live proxy configuration.
+Forwarded addresses are honored only from configured trusted proxies. On Railway,
+staging and production currently use `TRUSTED_PROXIES=*`. Staging was changed with
+explicit owner approval after live testing found inconsistent proxy-address rate
+limit buckets; production already used this setting. Both environments passed
+rate-limit checks with forged forwarding headers through their public HTTPS
+origins. This is evidence for the tested Railway ingress path, not proof that
+arbitrary direct/internal callers are safe: wildcard trust also trusts those
+callers. The production API had no TCP proxy configured at verification. Reassess
+proxy trust before exposing another ingress path or migrating platforms.
+Under-trusting can combine visitors under proxy addresses or split counters across
+proxies; over-trusting can permit address spoofing and rate-limit bypass.
 
 
 ### Owner reports and UTC retention
@@ -387,8 +394,7 @@ For example, on 26 November 2026, retain events from 28 October 00:00:00 UTC
 inclusive; delete only earlier timestamps. Reports filter this boundary even if
 a cleanup run is delayed. Historical analytics are limited to this retained period.
 
-After approved deployment, the existing production scheduler will run
-`analytics:cleanup` every five minutes,
+The existing production scheduler runs `analytics:cleanup` every five minutes,
 with overlap and single-server guards. No staging scheduler is added. The command
 captures fixed cutoffs, deletes in batches, rechecks cache expiry before deletion,
 and is safe to rerun after an interrupted/partially completed execution. Defaults
@@ -396,7 +402,7 @@ are 1000 rows per batch, up to 100 batches each for events and cache rows. Reach
 the budget with rows remaining exits nonzero and requests another run. Failures
 propagate as command failures rather than being silently marked successful.
 
-After deployment is explicitly approved, staging verification should first use:
+For manual staging verification, first inspect the dry-run result:
 
 ```sh
 php artisan analytics:cleanup --dry-run
@@ -413,7 +419,11 @@ php artisan analytics:cleanup --batch-size=1000 --max-batches=100
 The new additive `(created_at, id)` index supports bounded event pruning. The
 existing `(card_id, event_type, created_at)` index supports report filtering.
 Index creation can briefly lock writes; assess table size before the approved
-migration deployment. No migrations or cleanup have been run on staging/production.
+migration deployment. The index migration is applied in both environments.
+Staging API pre-deploy runs `/usr/local/bin/entrypoint.sh php artisan migrate
+--force --no-interaction`; production uses the same migration command. Manual
+staging cleanup and automatic production cleanup have been verified; neither
+live environment contained expired events for an old-event deletion test.
 
 
 ### Public browser tracking
