@@ -19,6 +19,9 @@ config([
     'session.driver' => 'file', 'session.files' => $runtime.'/sessions',
     'session.cookie' => 'nought-e2e-session', 'session.domain' => null, 'session.secure' => false,
     'cache.default' => 'array',
+    // All browser fixtures share localhost; production throttling is tested in PHPUnit.
+    'analytics.rate_limits.per_ip' => 10000,
+    'analytics.rate_limits.per_card_ip' => 1000,
     'filesystems.disks.card_assets.root' => $runtime.'/assets',
     'filesystems.disks.local.root' => $runtime.'/private',
     'logging.channels.single.path' => $runtime.'/laravel.log',

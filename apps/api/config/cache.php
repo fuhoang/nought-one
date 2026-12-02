@@ -34,6 +34,13 @@ return [
 
     'stores' => [
 
+        'analytics' => [
+            'driver' => 'database',
+            'connection' => env('DB_CACHE_CONNECTION'),
+            'table' => env('DB_CACHE_TABLE', 'cache'),
+            'prefix' => 'analytics-events:',
+        ],
+
         'array' => [
             'driver' => 'array',
             'serialize' => false,

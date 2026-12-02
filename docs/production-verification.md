@@ -245,6 +245,7 @@ to `main`. Documentation and Git maintenance were promoted through PRs #23–#24
 | Frontend security update | Merged: Next.js 16.4.6, patched minimatch path; 74 browser tests passed, runtime audit clear at last check |
 | Development dependency advisory | Closed: picomatch advisory withdrawn as not a security issue; full npm audit reported zero vulnerabilities on 24 November |
 | Rollback rehearsal | Staging API rollback/restoration passed on 17 November; previous frontend image redeployment/restoration and authenticated continuity passed on 23 November (details below) |
+| Unavailable public page HTTP status | Separate backlog: live customization checks found the unavailable screen returns HTTP 200, with no card details; API/vCard/QR return 404. Not part of analytics; collection must rely on published-card checks, never page HTTP status alone. |
 | Backups/PITR and isolated restoration | Deferred by owner; not enabled or claimed verified |
 | External uptime monitoring | Deferred by owner; provider and alerts not configured |
 

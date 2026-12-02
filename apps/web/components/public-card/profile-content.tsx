@@ -3,8 +3,8 @@ import type { CardProfile } from '@/lib/card-profile';
 import { safeWebsite } from '@/lib/card-appearance';
 import { CardImage } from './card-image';
 
-function ContactLink({ preview, href, external, className, children }: { preview: boolean; href: string; external?: boolean; className: string; children: ReactNode }) {
-  return preview ? <span className={className}>{children}</span> : <a className={className} href={href} target={external ? '_blank' : undefined} rel={external ? 'noopener noreferrer' : undefined}>{children}{external && <span className="sr-only"> (opens in a new tab)</span>}</a>;
+function ContactLink({ preview, href, external, track = false, className, children }: { preview: boolean; href: string; external?: boolean; track?: boolean; className: string; children: ReactNode }) {
+  return preview ? <span className={className}>{children}</span> : <a data-card-event={track ? 'link_click' : undefined} className={className} href={href} target={external ? '_blank' : undefined} rel={external ? 'noopener noreferrer' : undefined}>{children}{external && <span className="sr-only"> (opens in a new tab)</span>}</a>;
 }
 
 export function ProfileContent({ card, actions, preview = false, images }: { card: CardProfile; actions: ReactNode; preview?: boolean; images?: ReactNode }) {
@@ -36,7 +36,7 @@ export function ProfileContent({ card, actions, preview = false, images }: { car
     </section>}
     {card.links.length > 0 && <section className="links-section" aria-labelledby={`${prefix}links-heading`}>
       <SectionHeading id={`${prefix}links-heading`} className="eyebrow">ELSEWHERE</SectionHeading>
-      <div className="profile-links">{card.links.filter(link => safeWebsite(link.url)).map((link, index) => <ContactLink preview={preview} className="profile-link" key={`${index}-${link.url}`} href={link.url} external><span className="link-number" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span><span>{link.label}</span><span className="link-arrow" aria-hidden="true">↗</span></ContactLink>)}</div>
+      <div className="profile-links">{card.links.filter(link => safeWebsite(link.url)).map((link, index) => <ContactLink preview={preview} className="profile-link" track key={`${index}-${link.url}`} href={link.url} external><span className="link-number" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span><span>{link.label}</span><span className="link-arrow" aria-hidden="true">↗</span></ContactLink>)}</div>
     </section>}
     <footer className="profile-footer"><span>A simple way to stay connected.</span><span className="footer-mark" aria-hidden="true">0 · 1</span></footer>
   </>;
