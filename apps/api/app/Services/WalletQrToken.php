@@ -10,6 +10,11 @@ final class WalletQrToken
 {
     private const VERSION = "\x01";
 
+    public function urlFor(string $cardId, string $slug): string
+    {
+        return $this->frontendOrigin().'/w/'.$this->encode($cardId, $slug);
+    }
+
     public function encode(string $cardId, string $slug): string
     {
         if (! Str::isUuid($cardId) || ! self::validSlug($slug)) {
@@ -91,6 +96,11 @@ final class WalletQrToken
 
     private function aad(string $header): string
     {
+        return "nought.one/wallet-qr\0".$this->frontendOrigin()."\0".$header;
+    }
+
+    private function frontendOrigin(): string
+    {
         $url = rtrim(config('app.frontend_url'), '/');
         $parts = parse_url($url);
         $scheme = $parts['scheme'] ?? '';
@@ -107,7 +117,7 @@ final class WalletQrToken
             $origin .= ':'.$port;
         }
 
-        return "nought.one/wallet-qr\0".$origin."\0".$header;
+        return $origin;
     }
 
     private function base64Url(string $bytes): string

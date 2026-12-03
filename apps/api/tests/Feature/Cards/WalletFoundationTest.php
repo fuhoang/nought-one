@@ -1,0 +1,92 @@
+<?php
+
+namespace Tests\Feature\Cards;
+
+use App\Models\Card;
+use App\Models\User;
+use App\Services\PrepareWalletCard;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
+use Tests\TestCase;
+
+class WalletFoundationTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private const PROVIDERS = '/api/v1/wallet/providers';
+
+    public function test_provider_availability_requires_a_current_authenticated_session(): void
+    {
+        $this->getJson(self::PROVIDERS)->assertUnauthorized()->assertHeader('Cache-Control', 'no-store, private');
+
+        $user = User::factory()->create(['auth_version' => 1]);
+        $this->actingAs($user, 'web')->withSession(['auth_version' => 0])
+            ->withHeader('Origin', config('app.frontend_url'))
+            ->getJson(self::PROVIDERS)->assertUnauthorized()->assertHeader('Cache-Control', 'no-store, private');
+    }
+
+    public function test_provider_availability_only_reports_the_apple_feature_flag(): void
+    {
+        $this->actingAs(User::factory()->create())
+            ->getJson(self::PROVIDERS)->assertOk()->assertExactJson(['apple' => false])
+            ->assertHeader('Cache-Control', 'no-store, private');
+
+        config(['wallet.apple.enabled' => true]);
+        $this->getJson(self::PROVIDERS)->assertOk()->assertExactJson(['apple' => true]);
+    }
+
+    public function test_wallet_data_only_contains_allowed_fields_and_uses_the_identity_bound_resolver(): void
+    {
+        $card = Card::factory()->published()->create([
+            'display_name' => 'Alex Morgan',
+            'job_title' => null,
+            'company' => 'Studio Morgan',
+            'phone' => '+44 20 7946 0958',
+            'email' => 'alex@example.com',
+        ]);
+        $this->actingAs($card->user);
+        config(['app.frontend_url' => 'https://staging.nought.one/']);
+
+        $originalKeys = getenv('WALLET_QR_KEYS');
+        $originalActive = getenv('WALLET_QR_ACTIVE_KEY_ID');
+        try {
+            putenv('WALLET_QR_KEYS='.json_encode(['1' => base64_encode(random_bytes(32))], JSON_THROW_ON_ERROR));
+            putenv('WALLET_QR_ACTIVE_KEY_ID=1');
+
+            $data = app(PrepareWalletCard::class)($card);
+            $this->assertSame([
+                'cardId' => $card->id,
+                'displayName' => 'Alex Morgan',
+                'jobTitle' => null,
+                'company' => 'Studio Morgan',
+                'qrUrl' => $data->qrUrl,
+            ], get_object_vars($data));
+            $this->assertStringStartsWith('https://staging.nought.one/w/', $data->qrUrl);
+            $token = basename($data->qrUrl);
+            $this->getJson('/api/v1/public/wallet/qr', ['X-Wallet-QR' => $token])
+                ->assertOk()->assertExactJson(['slug' => $card->slug]);
+        } finally {
+            putenv($originalKeys === false ? 'WALLET_QR_KEYS' : 'WALLET_QR_KEYS='.$originalKeys);
+            putenv($originalActive === false ? 'WALLET_QR_ACTIVE_KEY_ID' : 'WALLET_QR_ACTIVE_KEY_ID='.$originalActive);
+        }
+    }
+
+    public function test_another_owner_cannot_prepare_wallet_data(): void
+    {
+        $card = Card::factory()->published()->create();
+        $this->actingAs(User::factory()->create());
+
+        $this->expectException(AuthorizationException::class);
+        app(PrepareWalletCard::class)($card);
+    }
+
+    public function test_owner_cannot_prepare_an_unpublished_card(): void
+    {
+        $card = Card::factory()->create(['is_published' => false]);
+        $this->actingAs($card->user);
+
+        $this->expectException(NotFoundHttpException::class);
+        app(PrepareWalletCard::class)($card);
+    }
+}

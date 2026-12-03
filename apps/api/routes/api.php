@@ -55,6 +55,12 @@ Route::prefix('v1')->name('api.v1.')->group(function () {
     Route::get('/public/cards/{slug}', PublicCardController::class)->name('public.cards.show');
 
     Route::middleware(['auth:sanctum', EnsureCurrentSession::class])->group(function () {
+        Route::get('/wallet/providers', function () {
+            return response()->json([
+                'apple' => config('wallet.apple.enabled') === true,
+            ], headers: ['Cache-Control' => 'private, no-store']);
+        })->name('wallet.providers');
+
         Route::prefix('cards/{card}/assets')->whereUuid('card')->scopeBindings()->name('cards.assets.')->group(function () {
             Route::get('/', [CardAssetController::class, 'index'])->name('index');
             Route::post('/', [CardAssetController::class, 'store'])->name('store');
