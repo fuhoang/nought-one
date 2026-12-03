@@ -65,21 +65,26 @@ test('publication and slug changes revoke old page and download URLs', async ({ 
   // An already-open page must not allow a stale contact download.
   await page.getByRole('button', { name: 'Save contact', exact: true }).click();
   await expect(page.getByRole('status').first()).toContainText('no longer available');
-  await page.reload();
+  const unpublished = await page.reload();
+  expect(unpublished?.status()).toBe(404);
+  expect(unpublished?.headers()['cache-control']).toContain('no-store');
   await expect(page.getByRole('heading', { name: /This connection/ })).toBeVisible();
   await expect(page.locator('meta[name="robots"]').first()).toHaveAttribute('content', /noindex/);
   for (const suffix of ['/contact.vcf', '/qr.png', '/opengraph-image']) expect((await page.request.get(path + suffix)).status()).toBe(404);
   expect((await mutate('PATCH', `/api/v1/cards/${card.id}`, { is_published: true })).status()).toBe(200);
-  await page.reload();
+  expect((await page.reload())?.status()).toBe(200);
   await expect(page.getByRole('heading', { name: card.display_name, exact: true })).toBeVisible();
   const newSlug = `${card.slug}-new`;
   expect((await mutate('PATCH', `/api/v1/cards/${card.id}`, { slug: newSlug })).status()).toBe(200);
-  await page.reload();
+  expect((await page.reload())?.status()).toBe(404);
   await expect(page.getByRole('heading', { name: /This connection/ })).toBeVisible();
   for (const suffix of ['/contact.vcf', '/qr.png', '/opengraph-image']) expect((await page.request.get(path + suffix)).status()).toBe(404);
   await page.goto(`/c/${newSlug}`);
   await expect(page.getByRole('heading', { name: card.display_name, exact: true })).toBeVisible();
   await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', `${site}/c/${newSlug}`);
+  expect((await mutate('DELETE', `/api/v1/cards/${card.id}`)).status()).toBe(204);
+  expect((await page.reload())?.status()).toBe(404);
+  await expect(page.getByRole('heading', { name: /This connection/ })).toBeVisible();
 });
 
 test('hidden links stay absent from the page and contact file after updates', async ({ page, session }) => {
@@ -130,7 +135,8 @@ test('clipboard denial has a keyboard-accessible manual fallback', async ({ page
 });
 
 test('unavailable cards render a readable error state', async ({ page }) => {
-  await page.goto('/c/nonexistent-public-card');
+  const response = await page.goto('/c/nonexistent-public-card');
+  expect(response?.status()).toBe(404);
   await expect(page.getByRole('heading', { name: /This connection/ })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Save contact' })).toHaveCount(0);
 });
