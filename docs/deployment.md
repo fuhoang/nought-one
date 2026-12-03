@@ -471,3 +471,24 @@ and abort stale requests. Failed loads retain the chosen period and offer retry.
 A revoked session clears results and offers sign-in; missing/other-owner cards show
 an unavailable state without card data. Dashboard routes inherit noindex metadata.
 No public API contract, dependency or infrastructure component was added.
+
+### Wallet QR keys
+
+Wallet QR links are bound to the card UUID, its original slug and the configured
+`FRONTEND_URL` origin. Set the API service's runtime variables
+`WALLET_QR_ACTIVE_KEY_ID` (an integer from 0 to 255) and `WALLET_QR_KEYS`
+(a JSON object mapping those IDs to base64-encoded 32-byte random keys). Use
+separate keys for staging and production, independent of Laravel and Apple
+credentials. No keys are needed while there are no issued links. Keep raw keys
+out of Laravel's cached configuration, frontend variables and logs. Limit
+access to the backend runtime secret store and redact token-bearing paths and
+query strings in any configurable access logs or diagnostics.
+
+To rotate, distribute the new key to every API replica before changing the
+active ID. Verify old and new disposable links during rollout. Keep previous
+keys for as long as their passes should resolve; there is no automatic token
+expiry. Do not recycle an ID within the token version. Preserve the keyring in
+the approved secret backup separately from application files. On loss, restore
+the same keys or reissue the affected passes. On compromise, remove the key
+from every replica rather than rolling back to it, and reissue the affected
+passes. Changing the configured public origin also invalidates existing links.

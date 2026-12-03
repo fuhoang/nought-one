@@ -7,6 +7,7 @@ use App\Http\Controllers\Api\V1\CardLinkController;
 use App\Http\Controllers\Api\V1\PublicCardAssetController;
 use App\Http\Controllers\Api\V1\PublicCardController;
 use App\Http\Controllers\Api\V1\PublicCardEventController;
+use App\Http\Controllers\Api\V1\WalletQrController;
 use App\Http\Middleware\EnsureCurrentSession;
 use App\Http\Middleware\ThrottleCardEvents;
 use App\Http\Middleware\ValidateAnalyticsRequest;
@@ -39,6 +40,11 @@ Route::prefix('v1')->group(function () {
 });
 
 Route::prefix('v1')->name('api.v1.')->group(function () {
+    Route::get('/public/wallet/qr/{slug?}', WalletQrController::class)
+        ->where('slug', '[a-z0-9]+(?:-[a-z0-9]+)*')
+        ->withoutMiddleware(EnsureFrontendRequestsAreStateful::class)
+        ->name('public.wallet.qr');
+
     Route::post('/public/cards/{slug}/events', PublicCardEventController::class)
         ->withoutMiddleware(EnsureFrontendRequestsAreStateful::class)
         ->middleware([ValidateAnalyticsRequest::class, ThrottleCardEvents::class])
