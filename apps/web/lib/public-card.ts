@@ -1,7 +1,7 @@
 import 'server-only';
 import { cache } from 'react';
 import { apiOrigin } from './site-config';
-import { serverApiOrigin } from './server-api-origin';
+import { requestPublicCard } from './public-card-request';
 
 export type { CardProfile as PublicCard } from './card-profile';
 import type { CardProfile as PublicCard } from './card-profile';
@@ -55,12 +55,9 @@ export function parsePublicCard(value: unknown, slug: string): PublicCard {
 }
 
 export async function fetchPublicCard(slug: string): Promise<PublicCard | null> {
-  if (slug.length > 100 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) return null;
   try {
-    const response = await fetch(new URL(`/api/v1/public/cards/${encodeURIComponent(slug)}`, serverApiOrigin()), {
-      cache: 'no-store', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(8000), redirect: 'error',
-    });
-    if (response.status === 404) return null;
+    const response = await requestPublicCard(slug, 'GET');
+    if (!response || response.status === 404) return null;
     if (!response.ok) throw new CardApiError();
     const body: unknown = await response.json();
     if (!object(body)) throw new CardApiError();
