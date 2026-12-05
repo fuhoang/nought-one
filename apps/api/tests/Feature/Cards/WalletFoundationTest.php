@@ -53,6 +53,44 @@ class WalletFoundationTest extends TestCase
         $this->postJson($url)->assertServiceUnavailable()->assertHeader('Cache-Control', 'no-store, private');
     }
 
+    public function test_issuance_rejects_a_revoked_session_and_a_deleted_card(): void
+    {
+        $card = Card::factory()->published()->create();
+        $card->user->forceFill(['auth_version' => 1])->save();
+        $url = '/api/v1/cards/'.$card->id.'/wallet/apple';
+        $this->withHeader('Origin', 'http://localhost:3000')
+            ->actingAs($card->user, 'web')->withSession(['auth_version' => 0]);
+
+        $this->postJson($url)->assertUnauthorized()->assertHeader('Cache-Control', 'no-store, private');
+        $this->assertGuest('web');
+
+        $card->delete();
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($card->user, 'web')->withSession(['auth_version' => 1])
+            ->postJson($url)->assertNotFound()->assertHeader('Cache-Control', 'no-store, private');
+    }
+
+    public function test_issuance_rate_limit_is_shared_across_cards_but_not_across_owners(): void
+    {
+        $card = Card::factory()->published()->create();
+        $secondCard = Card::factory()->for($card->user)->published()->create();
+        $otherCard = Card::factory()->published()->create();
+        config(['wallet.apple.enabled' => true]);
+        $this->withHeader('Origin', 'http://localhost:3000')->actingAs($card->user, 'web');
+
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $this->postJson('/api/v1/cards/'.$card->id.'/wallet/apple')->assertServiceUnavailable();
+        }
+
+        $this->post('/api/v1/cards/'.$secondCard->id.'/wallet/apple', [], ['Accept' => 'text/html'])
+            ->assertTooManyRequests()->assertHeader('Retry-After')
+            ->assertHeader('Cache-Control', 'no-store, private')->assertSee('Too many download attempts.');
+
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($otherCard->user, 'web')
+            ->postJson('/api/v1/cards/'.$otherCard->id.'/wallet/apple')->assertServiceUnavailable();
+    }
+
     public function test_wallet_data_only_contains_allowed_fields_and_uses_the_identity_bound_resolver(): void
     {
         $card = Card::factory()->published()->create([

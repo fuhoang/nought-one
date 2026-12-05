@@ -158,6 +158,22 @@ final class ApplePassSigningTest extends TestCase
         $this->assertStringStartsWith("PK\x03\x04", $download->getContent());
     }
 
+    public function test_signer_failure_returns_a_generic_non_cacheable_error_instead_of_a_pass(): void
+    {
+        $card = Card::factory()->published()->create();
+        putenv('WALLET_QR_ACTIVE_KEY_ID=1');
+        putenv('WALLET_QR_KEYS='.json_encode([1 => base64_encode(random_bytes(32))], JSON_THROW_ON_ERROR));
+        config(['app.debug' => false]);
+        $signer = $this->createMock(ApplePassSigner::class);
+        $signer->expects($this->once())->method('sign')->willThrowException(new \RuntimeException('Test-only signer diagnostic.'));
+        $this->app->instance(ApplePassSigner::class, $signer);
+
+        $this->actingAs($card->user, 'web')->withHeader('Origin', 'http://localhost:3000')
+            ->postJson('/api/v1/cards/'.$card->id.'/wallet/apple')->assertServiceUnavailable()
+            ->assertExactJson(['message' => 'Apple Wallet is temporarily unavailable.'])
+            ->assertHeader('Cache-Control', 'no-store, private')->assertHeaderMissing('Content-Disposition');
+    }
+
     private function setCredentials(int $leafDays = 1): void
     {
         $config = $this->directory.'/openssl.cnf';
