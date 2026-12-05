@@ -2,17 +2,20 @@
 
 namespace Tests\Feature\Cards;
 
-use App\Models\User;
+use App\Models\Card;
 use App\Services\ApplePassBuilder;
 use App\Services\ApplePassSigner;
 use App\Services\ApplePassSigningException;
 use App\Services\OpenSslApplePassSigner;
 use App\Support\WalletCardData;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 use ZipArchive;
 
 final class ApplePassSigningTest extends TestCase
 {
+    use RefreshDatabase;
+
     private const PASS_TYPE = 'pass.one.nought.testing';
 
     private const TEAM = 'TESTTEAM01';
@@ -27,8 +30,11 @@ final class ApplePassSigningTest extends TestCase
         parent::setUp();
         $this->directory = sys_get_temp_dir().'/wallet-test-'.bin2hex(random_bytes(10));
         mkdir($this->directory, 0700);
-        foreach (['CERTIFICATE_BASE64', 'INTERMEDIATE_BASE64', 'PRIVATE_KEY_BASE64', 'PRIVATE_KEY_PASSWORD'] as $suffix) {
-            $name = 'WALLET_APPLE_'.$suffix;
+        foreach ([
+            'WALLET_APPLE_CERTIFICATE_BASE64', 'WALLET_APPLE_INTERMEDIATE_BASE64',
+            'WALLET_APPLE_PRIVATE_KEY_BASE64', 'WALLET_APPLE_PRIVATE_KEY_PASSWORD',
+            'WALLET_QR_ACTIVE_KEY_ID', 'WALLET_QR_KEYS',
+        ] as $name) {
             $this->originalEnvironment[$name] = getenv($name);
             putenv($name);
         }
@@ -61,11 +67,6 @@ final class ApplePassSigningTest extends TestCase
         $signer = $this->app->make(ApplePassSigner::class);
         $this->assertInstanceOf(OpenSslApplePassSigner::class, $signer);
         $this->assertTrue($signer->isReady());
-        $this->actingAs(User::factory()->make())->getJson('/api/v1/wallet/providers')
-            ->assertOk()->assertExactJson(['apple' => true]);
-        config(['wallet.apple.enabled' => false]);
-        $this->getJson('/api/v1/wallet/providers')->assertOk()->assertExactJson(['apple' => false]);
-
         $card = new WalletCardData('ebc317c3-c3af-4cba-9192-0df954e72803', 'Alex Morgan', null, null, 'https://nought.one/w/test-token');
         $archive = $this->app->make(ApplePassBuilder::class)->build($card, self::PASS_TYPE, self::TEAM, 'Nought One');
         file_put_contents($this->directory.'/pass.pkpass', $archive);
@@ -129,6 +130,32 @@ final class ApplePassSigningTest extends TestCase
         $this->setCredentials(0);
 
         $this->assertFalse($this->app->make(OpenSslApplePassSigner::class)->isReady());
+    }
+
+    public function test_owner_can_issue_signed_pass_with_the_native_form_and_valid_csrf_only(): void
+    {
+        $this->setCredentials();
+        $card = Card::factory()->published()->create();
+        $this->actingAs($card->user, 'web')->withSession(['_token' => 'isolated-wallet-csrf'])
+            ->withHeader('Origin', 'http://localhost:3000');
+        $this->getJson('/api/v1/wallet/providers')->assertOk()->assertExactJson(['apple' => false]);
+        putenv('WALLET_QR_ACTIVE_KEY_ID=1');
+        putenv('WALLET_QR_KEYS='.json_encode([1 => base64_encode(random_bytes(32))], JSON_THROW_ON_ERROR));
+        $this->getJson('/api/v1/wallet/providers')->assertOk()->assertExactJson(['apple' => true]);
+
+        $this->app['env'] = 'local';
+        $url = '/api/v1/cards/'.$card->id.'/wallet/apple';
+        $headers = ['Accept' => 'text/html', 'Sec-Fetch-Site' => 'same-site'];
+        $this->getJson('/api/v1/wallet/apple/form-token')->assertOk()
+            ->assertExactJson(['token' => 'isolated-wallet-csrf'])
+            ->assertHeader('Cache-Control', 'no-store, private');
+        $this->post($url, [], $headers)->assertStatus(419)->assertSee('Sign in to nought.one');
+        $this->post($url, ['_token' => 'wrong'], $headers)->assertStatus(419);
+        $download = $this->post($url, ['_token' => 'isolated-wallet-csrf'], $headers)
+            ->assertOk()->assertHeader('Content-Type', 'application/vnd.apple.pkpass')
+            ->assertHeader('Cache-Control', 'no-store, private')
+            ->assertHeader('Content-Disposition', 'attachment; filename="nought-one.pkpass"');
+        $this->assertStringStartsWith("PK\x03\x04", $download->getContent());
     }
 
     private function setCredentials(int $leafDays = 1): void

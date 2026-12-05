@@ -6,8 +6,9 @@ import { notifySessionChange, useSession, type User } from '@/lib/auth';
 import { apiRequest, ApiError } from '@/lib/browser-api';
 import { VerificationNotice } from '@/components/auth/verification-notice';
 import { getCards, type CardPage } from '@/lib/cards';
+import { AppleWalletAction } from './apple-wallet-action';
 
-export function Dashboard({ origin }: { origin: string }) {
+export function Dashboard({ origin, walletBadge }: { origin: string; walletBadge: boolean }) {
   const session = useSession(origin);
   // Discard preserved auth-page state when the API reports an expired session.
   useEffect(() => { if (session.status === 'guest') window.location.replace('/login'); }, [session.status]);
@@ -15,16 +16,26 @@ export function Dashboard({ origin }: { origin: string }) {
     {session.status === 'error' ? <><p role="alert">{session.message}</p><button className="button button-secondary" onClick={session.retry}>Try again</button></> : <p role="status">Checking your session…</p>}
   </main>;
   // Unmounting on session changes discards all private card state and cancels requests.
-  return <CardDashboard key={session.user.id} origin={origin} user={session.user} recheck={session.retry} />;
+  return <CardDashboard key={session.user.id} origin={origin} user={session.user} recheck={session.retry} walletBadge={walletBadge} />;
 }
 
-function CardDashboard({ origin, user, recheck }: { origin: string; user: User; recheck: () => void }) {
+function CardDashboard({ origin, user, recheck, walletBadge }: { origin: string; user: User; recheck: () => void; walletBadge: boolean }) {
   const [page, setPage] = useState(1);
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<CardPage | null>(null);
   const [error, setError] = useState('');
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState('');
+  const [appleWallet, setAppleWallet] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    apiRequest<{ apple: boolean }>(origin, '/api/v1/wallet/providers', { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setAppleWallet(data?.apple === true); })
+      .catch(error => {
+        if (!controller.signal.aborted && error instanceof ApiError && error.status === 401) recheck();
+      });
+    return () => controller.abort();
+  }, [origin, recheck]);
   useEffect(() => {
     const controller = new AbortController();
     getCards(origin, page, controller.signal).then(data => {
@@ -68,6 +79,7 @@ function CardDashboard({ origin, user, recheck }: { origin: string; user: User; 
           <a className="button button-secondary edit-card-link" href={`/dashboard/cards/${card.id}/edit`}>Edit card<span className="sr-only"> for {card.display_name}</span></a>
           <Link className="card-public-link" href={`/dashboard/cards/${card.id}/analytics`} prefetch={false}>View analytics<span className="sr-only"> for {card.display_name}</span></Link>
           {card.is_published ? <Link className="card-public-link" href={`/c/${encodeURIComponent(card.slug)}`} prefetch={false}>View public card <span aria-hidden="true">↗</span><span className="sr-only"> for {card.display_name}</span></Link> : <p className="card-private-note">Only visible to you</p>}
+          {appleWallet && card.is_published && <AppleWalletAction origin={origin} cardId={card.id} cardName={card.display_name} badge={walletBadge} onExpired={recheck} />}
         </li>)}</ul>
         <nav className="dashboard-pagination" aria-label="Card pages"><button className="button button-secondary" disabled={page <= 1} onClick={() => load(page - 1)}>Previous</button><p role="status">Page {result.meta.current_page} of {result.meta.last_page}</p><button className="button button-secondary" disabled={page >= result.meta.last_page} onClick={() => load(page + 1)}>Next</button></nav></>}
     </main>

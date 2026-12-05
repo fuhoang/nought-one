@@ -196,3 +196,10 @@ body {
   .analytics-totals > div { padding: 18px; }
   .analytics-daily table { font-size: 12px; }
 }
+
+.wallet-action { display: grid; justify-items: start; gap: 8px; margin-top: 12px; }
+.wallet-action .card-private-note { min-height: auto; padding-top: 0; border: 0; margin: 0; }
+.wallet-action [role="status"], .wallet-action [role="alert"] { font-size: 13px; margin: 0; }
+.wallet-badge { display: inline-flex; padding: 4px; border: 0; background: transparent; cursor: pointer; }
+.wallet-badge img { display: block; width: auto; height: 40px; }
+.wallet-badge:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }

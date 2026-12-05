@@ -15,10 +15,42 @@ final class WalletQrToken
         return $this->frontendOrigin().'/w/'.$this->encode($cardId, $slug);
     }
 
+    public function isReady(): bool
+    {
+        if (! function_exists('sodium_crypto_aead_xchacha20poly1305_ietf_encrypt')) {
+            return false;
+        }
+
+        try {
+            $this->frontendOrigin();
+            $this->activeKey();
+
+            return true;
+        } catch (RuntimeException) {
+            return false;
+        }
+    }
+
     public function encode(string $cardId, string $slug): string
     {
         if (! Str::isUuid($cardId) || ! self::validSlug($slug)) {
             throw new InvalidArgumentException('Invalid Wallet QR card identity.');
+        }
+
+        [$id, $key] = $this->activeKey();
+        $header = self::VERSION.chr($id);
+        $nonce = random_bytes(SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES);
+        $plaintext = hex2bin(str_replace('-', '', $cardId)).$slug;
+        $encrypted = sodium_crypto_aead_xchacha20poly1305_ietf_encrypt($plaintext, $this->aad($header), $nonce, $key);
+
+        return $this->base64Url($header.$nonce.$encrypted);
+    }
+
+    /** @return array{int, string} */
+    private function activeKey(): array
+    {
+        if (! function_exists('sodium_crypto_aead_xchacha20poly1305_ietf_encrypt')) {
+            throw new RuntimeException('Wallet QR encryption is unavailable.');
         }
 
         $active = getenv('WALLET_QR_ACTIVE_KEY_ID');
@@ -27,12 +59,7 @@ final class WalletQrToken
             throw new RuntimeException('Wallet QR is not configured for issuance.');
         }
 
-        $header = self::VERSION.chr((int) $active);
-        $nonce = random_bytes(SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES);
-        $plaintext = hex2bin(str_replace('-', '', $cardId)).$slug;
-        $encrypted = sodium_crypto_aead_xchacha20poly1305_ietf_encrypt($plaintext, $this->aad($header), $nonce, $keys[$active]);
-
-        return $this->base64Url($header.$nonce.$encrypted);
+        return [(int) $active, $keys[$active]];
     }
 
     /** @return array{cardId: string, slug: string}|null */

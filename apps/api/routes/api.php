@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\V1\AppleWalletController;
 use App\Http\Controllers\Api\V1\CardAnalyticsController;
 use App\Http\Controllers\Api\V1\CardAssetController;
 use App\Http\Controllers\Api\V1\CardController;
@@ -11,7 +12,6 @@ use App\Http\Controllers\Api\V1\WalletQrController;
 use App\Http\Middleware\EnsureCurrentSession;
 use App\Http\Middleware\ThrottleCardEvents;
 use App\Http\Middleware\ValidateAnalyticsRequest;
-use App\Services\OpenSslApplePassSigner;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful;
@@ -56,11 +56,10 @@ Route::prefix('v1')->name('api.v1.')->group(function () {
     Route::get('/public/cards/{slug}', PublicCardController::class)->name('public.cards.show');
 
     Route::middleware(['auth:sanctum', EnsureCurrentSession::class])->group(function () {
-        Route::get('/wallet/providers', function (OpenSslApplePassSigner $signer) {
-            return response()->json([
-                'apple' => config('wallet.apple.enabled') === true && $signer->isReady(),
-            ], headers: ['Cache-Control' => 'private, no-store']);
-        })->name('wallet.providers');
+        Route::get('/wallet/providers', [AppleWalletController::class, 'providers'])->name('wallet.providers');
+        Route::get('/wallet/apple/form-token', [AppleWalletController::class, 'formToken'])->name('wallet.apple.form-token');
+        Route::post('/cards/{card}/wallet/apple', [AppleWalletController::class, 'issue'])
+            ->whereUuid('card')->middleware('throttle:apple-wallet')->name('cards.wallet.apple');
 
         Route::prefix('cards/{card}/assets')->whereUuid('card')->scopeBindings()->name('cards.assets.')->group(function () {
             Route::get('/', [CardAssetController::class, 'index'])->name('index');

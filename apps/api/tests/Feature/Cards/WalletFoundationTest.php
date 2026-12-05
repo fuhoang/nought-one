@@ -36,6 +36,23 @@ class WalletFoundationTest extends TestCase
         $this->getJson(self::PROVIDERS)->assertOk()->assertExactJson(['apple' => false]);
     }
 
+    public function test_issue_hides_disabled_unpublished_and_other_owners_cards(): void
+    {
+        $card = Card::factory()->published()->create();
+        $url = '/api/v1/cards/'.$card->id.'/wallet/apple';
+        $this->withHeader('Origin', 'http://localhost:3000')
+            ->postJson($url)->assertUnauthorized()->assertHeader('Cache-Control', 'no-store, private');
+        $this->actingAs($card->user, 'web')->postJson($url)->assertNotFound();
+        config(['wallet.apple.enabled' => true]);
+        $this->app['auth']->forgetGuards();
+        $this->actingAs(User::factory()->create(), 'web')->postJson($url)->assertNotFound();
+        $card->update(['is_published' => false]);
+        $this->app['auth']->forgetGuards();
+        $this->actingAs($card->user, 'web')->postJson($url)->assertNotFound();
+        $card->update(['is_published' => true]);
+        $this->postJson($url)->assertServiceUnavailable()->assertHeader('Cache-Control', 'no-store, private');
+    }
+
     public function test_wallet_data_only_contains_allowed_fields_and_uses_the_identity_bound_resolver(): void
     {
         $card = Card::factory()->published()->create([

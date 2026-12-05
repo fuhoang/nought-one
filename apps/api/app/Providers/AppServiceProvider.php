@@ -55,5 +55,6 @@ class AppServiceProvider extends ServiceProvider
             Limit::perMinute(3)->by('recovery-email:'.hash('sha256', (is_string($request->input('email')) ? strtolower($request->input('email')) : '').'|'.$request->ip())),
         ]);
         RateLimiter::for('verification', fn (Request $request): Limit => Limit::perMinute(1)->by('verification:'.$request->user()->getAuthIdentifier()));
+        RateLimiter::for('apple-wallet', fn (Request $request): Limit => Limit::perMinute(5)->by($request->user()->getAuthIdentifier()));
     }
 }

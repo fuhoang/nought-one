@@ -528,3 +528,10 @@ rollback only while still valid and uncompromised. If signing fails, disable
 issuance until a valid set is configured; if credentials were compromised,
 revoke and replace them instead of rolling back. Keep Wallet QR encryption
 keys independent of these rotations.
+
+Before showing the official dashboard badge, an authorized account holder
+must obtain the English web SVG from the
+[Apple Wallet badge guidelines](https://developer.apple.com/wallet/add-to-apple-wallet-guidelines/).
+Use the original artwork unchanged at `apps/web/public/wallet/add-to-apple-wallet.svg`
+in the web build. Until supplied, the dashboard uses a plain text button for
+eligible cards rather than recreating the badge.
