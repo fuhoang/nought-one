@@ -26,14 +26,14 @@ class WalletFoundationTest extends TestCase
             ->getJson(self::PROVIDERS)->assertUnauthorized()->assertHeader('Cache-Control', 'no-store, private');
     }
 
-    public function test_provider_availability_only_reports_the_apple_feature_flag(): void
+    public function test_provider_availability_is_false_by_default_and_with_incomplete_configuration(): void
     {
         $this->actingAs(User::factory()->create())
             ->getJson(self::PROVIDERS)->assertOk()->assertExactJson(['apple' => false])
             ->assertHeader('Cache-Control', 'no-store, private');
 
-        config(['wallet.apple.enabled' => true]);
-        $this->getJson(self::PROVIDERS)->assertOk()->assertExactJson(['apple' => true]);
+        config(['wallet.apple.enabled' => true, 'wallet.apple.pass_type_identifier' => null]);
+        $this->getJson(self::PROVIDERS)->assertOk()->assertExactJson(['apple' => false]);
     }
 
     public function test_wallet_data_only_contains_allowed_fields_and_uses_the_identity_bound_resolver(): void

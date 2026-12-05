@@ -492,3 +492,39 @@ the approved secret backup separately from application files. On loss, restore
 the same keys or reissue the affected passes. On compromise, remove the key
 from every replica rather than rolling back to it, and reissue the affected
 passes. Changing the configured public origin also invalidates existing links.
+
+### Apple Wallet signing
+
+Keep `WALLET_APPLE_ENABLED=false` until staging has passed a real device
+install. Set `WALLET_APPLE_PASS_TYPE_ID`, `WALLET_APPLE_TEAM_ID`, and
+`WALLET_APPLE_ORGANIZATION_NAME` separately for each environment. Use
+different Pass Type IDs and credentials for staging and production.
+
+An authorized Apple Developer account holder provisions a Pass Type ID
+certificate and the matching private key. Obtain the matching
+[Apple WWDR intermediate](https://developer.apple.com/help/account/certificates/wwdr-intermediate-certificates/)
+from Apple. Use the issuer of the leaf certificate, not just the newest
+intermediate. Convert each item to PEM before encoding it and use Railway's
+runtime secret variables on the API service only:
+
+- `WALLET_APPLE_CERTIFICATE_BASE64`: complete PEM leaf certificate, base64-encoded.
+- `WALLET_APPLE_PRIVATE_KEY_BASE64`: complete PEM private key, base64-encoded.
+- `WALLET_APPLE_PRIVATE_KEY_PASSWORD`: passphrase for an encrypted PEM key; omit for an unencrypted key.
+- `WALLET_APPLE_INTERMEDIATE_BASE64`: complete PEM intermediate certificate, base64-encoded.
+
+Base64 is transport encoding, not encryption. Do not commit keys, paste
+them into chat, or put these variables on Next.js or in Laravel's config cache.
+The signer checks the dates, identities, key match and issuer signature; this
+local check is not proof of Apple trust, revocation status or device acceptance.
+It writes only the manifest, public intermediate and resulting signature to
+private temporary files, which are removed after signing.
+
+Before expiry, renew the certificate under the same Pass Type ID. Provision
+and test the new credential set in staging, including an actual signed pass
+on an iPhone. Replace the leaf, key, optional passphrase and matching
+intermediate together in the API service, then restart or redeploy all API
+replicas. Keep the previous complete set in the approved secret store for
+rollback only while still valid and uncompromised. If signing fails, disable
+issuance until a valid set is configured; if credentials were compromised,
+revoke and replace them instead of rolling back. Keep Wallet QR encryption
+keys independent of these rotations.
