@@ -535,3 +535,26 @@ must obtain the English web SVG from the
 Use the original artwork unchanged at `apps/web/public/wallet/add-to-apple-wallet.svg`
 in the web build. Until supplied, the dashboard uses a plain text button for
 eligible cards rather than recreating the badge.
+
+## Subscription entitlement foundation
+
+The Free and Pro catalogue lives in `apps/api/config/entitlements.php`.
+Its limits and planned premium capabilities describe the product, not what
+is currently enforced or implemented. Future entitlement API responses
+should expose configured limits separately from effective restrictions
+and compute actions such as `can_create` using the same enforcement state
+as the write path. Expose only implemented capabilities as available.
+
+Commercial enforcement defaults off. Slice 1 adds no enforcement consumers,
+Checkout routes, entitlement grant endpoints or Stripe dependencies. The
+additive migration does not backfill account entitlements or start a notice
+period. No entitlement row means Free. Paid coverage, renewal grace and
+existing-account transition windows use inclusive starts and exclusive UTC
+ends. Suspension and revocation are current holds, not scheduled dates.
+
+Future trusted billing writers must acquire the user row lock first,
+verify paid coverage and the renewal that failed, and preserve the original
+start when confirmed coverage is contiguous. A late confirmation of
+uninterrupted paid coverage is not a lapse; a new paid interval after an
+actual gap has a new start. Future reconciliation must settle that distinction
+before applying a downgrade and before overwriting the prior coverage record.
