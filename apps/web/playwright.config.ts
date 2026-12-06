@@ -1,4 +1,10 @@
 import { defineConfig, devices } from '@playwright/test';
+import { randomBytes } from 'node:crypto';
+
+if (process.env.E2E_EXTERNAL_SERVERS !== '1') {
+  process.env.WALLET_QR_KEYS ??= JSON.stringify({ 1: randomBytes(32).toString('base64') });
+  process.env.WALLET_QR_ACTIVE_KEY_ID ??= '1';
+}
 
 export default defineConfig({
   testDir: './tests',

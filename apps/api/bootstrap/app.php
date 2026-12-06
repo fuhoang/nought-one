@@ -28,7 +28,22 @@ return Application::configure(basePath: dirname(__DIR__))
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->respond(function (Response $response): Response {
-            if (request()->is('forgot-password', 'reset-password', 'email/*', 'api/v1/cards/*/analytics')) {
+            $walletIssue = request()->is('api/v1/cards/*/wallet/apple');
+            if ($walletIssue && in_array('text/html', request()->getAcceptableContentTypes(), true) && ! request()->expectsJson()) {
+                $status = $response->getStatusCode();
+                $headers = ['Cache-Control' => 'private, no-store', 'X-Robots-Tag' => 'noindex'];
+                $retryAfter = $response->headers->get('Retry-After');
+                if ($retryAfter !== null) {
+                    $headers['Retry-After'] = $retryAfter;
+                }
+
+                return response()->view('wallet-error', [
+                    'status' => $status,
+                    'frontend' => rtrim(config('app.frontend_url'), '/'),
+                ], $status, $headers);
+            }
+
+            if ($walletIssue || request()->is('forgot-password', 'reset-password', 'email/*', 'api/v1/cards/*/analytics', 'api/v1/wallet/*', 'api/v1/public/wallet/qr', 'api/v1/public/wallet/qr/*')) {
                 $response->headers->set('Cache-Control', 'private, no-store');
             }
 

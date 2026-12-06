@@ -471,3 +471,67 @@ and abort stale requests. Failed loads retain the chosen period and offer retry.
 A revoked session clears results and offers sign-in; missing/other-owner cards show
 an unavailable state without card data. Dashboard routes inherit noindex metadata.
 No public API contract, dependency or infrastructure component was added.
+
+### Wallet QR keys
+
+Wallet QR links are bound to the card UUID, its original slug and the configured
+`FRONTEND_URL` origin. Set the API service's runtime variables
+`WALLET_QR_ACTIVE_KEY_ID` (an integer from 0 to 255) and `WALLET_QR_KEYS`
+(a JSON object mapping those IDs to base64-encoded 32-byte random keys). Use
+separate keys for staging and production, independent of Laravel and Apple
+credentials. No keys are needed while there are no issued links. Keep raw keys
+out of Laravel's cached configuration, frontend variables and logs. Limit
+access to the backend runtime secret store and redact token-bearing paths and
+query strings in any configurable access logs or diagnostics.
+
+To rotate, distribute the new key to every API replica before changing the
+active ID. Verify old and new disposable links during rollout. Keep previous
+keys for as long as their passes should resolve; there is no automatic token
+expiry. Do not recycle an ID within the token version. Preserve the keyring in
+the approved secret backup separately from application files. On loss, restore
+the same keys or reissue the affected passes. On compromise, remove the key
+from every replica rather than rolling back to it, and reissue the affected
+passes. Changing the configured public origin also invalidates existing links.
+
+### Apple Wallet signing
+
+Keep `WALLET_APPLE_ENABLED=false` until staging has passed a real device
+install. Set `WALLET_APPLE_PASS_TYPE_ID`, `WALLET_APPLE_TEAM_ID`, and
+`WALLET_APPLE_ORGANIZATION_NAME` separately for each environment. Use
+different Pass Type IDs and credentials for staging and production.
+
+An authorized Apple Developer account holder provisions a Pass Type ID
+certificate and the matching private key. Obtain the matching
+[Apple WWDR intermediate](https://developer.apple.com/help/account/certificates/wwdr-intermediate-certificates/)
+from Apple. Use the issuer of the leaf certificate, not just the newest
+intermediate. Convert each item to PEM before encoding it and use Railway's
+runtime secret variables on the API service only:
+
+- `WALLET_APPLE_CERTIFICATE_BASE64`: complete PEM leaf certificate, base64-encoded.
+- `WALLET_APPLE_PRIVATE_KEY_BASE64`: complete PEM private key, base64-encoded.
+- `WALLET_APPLE_PRIVATE_KEY_PASSWORD`: passphrase for an encrypted PEM key; omit for an unencrypted key.
+- `WALLET_APPLE_INTERMEDIATE_BASE64`: complete PEM intermediate certificate, base64-encoded.
+
+Base64 is transport encoding, not encryption. Do not commit keys, paste
+them into chat, or put these variables on Next.js or in Laravel's config cache.
+The signer checks the dates, identities, key match and issuer signature; this
+local check is not proof of Apple trust, revocation status or device acceptance.
+It writes only the manifest, public intermediate and resulting signature to
+private temporary files, which are removed after signing.
+
+Before expiry, renew the certificate under the same Pass Type ID. Provision
+and test the new credential set in staging, including an actual signed pass
+on an iPhone. Replace the leaf, key, optional passphrase and matching
+intermediate together in the API service, then restart or redeploy all API
+replicas. Keep the previous complete set in the approved secret store for
+rollback only while still valid and uncompromised. If signing fails, disable
+issuance until a valid set is configured; if credentials were compromised,
+revoke and replace them instead of rolling back. Keep Wallet QR encryption
+keys independent of these rotations.
+
+Before showing the official dashboard badge, an authorized account holder
+must obtain the English web SVG from the
+[Apple Wallet badge guidelines](https://developer.apple.com/wallet/add-to-apple-wallet-guidelines/).
+Use the original artwork unchanged at `apps/web/public/wallet/add-to-apple-wallet.svg`
+in the web build. Until supplied, the dashboard uses a plain text button for
+eligible cards rather than recreating the badge.

@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\V1\AppleWalletController;
 use App\Http\Controllers\Api\V1\CardAnalyticsController;
 use App\Http\Controllers\Api\V1\CardAssetController;
 use App\Http\Controllers\Api\V1\CardController;
@@ -7,6 +8,7 @@ use App\Http\Controllers\Api\V1\CardLinkController;
 use App\Http\Controllers\Api\V1\PublicCardAssetController;
 use App\Http\Controllers\Api\V1\PublicCardController;
 use App\Http\Controllers\Api\V1\PublicCardEventController;
+use App\Http\Controllers\Api\V1\WalletQrController;
 use App\Http\Middleware\EnsureCurrentSession;
 use App\Http\Middleware\ThrottleCardEvents;
 use App\Http\Middleware\ValidateAnalyticsRequest;
@@ -39,6 +41,11 @@ Route::prefix('v1')->group(function () {
 });
 
 Route::prefix('v1')->name('api.v1.')->group(function () {
+    Route::get('/public/wallet/qr/{slug?}', WalletQrController::class)
+        ->where('slug', '[a-z0-9]+(?:-[a-z0-9]+)*')
+        ->withoutMiddleware(EnsureFrontendRequestsAreStateful::class)
+        ->name('public.wallet.qr');
+
     Route::post('/public/cards/{slug}/events', PublicCardEventController::class)
         ->withoutMiddleware(EnsureFrontendRequestsAreStateful::class)
         ->middleware([ValidateAnalyticsRequest::class, ThrottleCardEvents::class])
@@ -49,6 +56,11 @@ Route::prefix('v1')->name('api.v1.')->group(function () {
     Route::get('/public/cards/{slug}', PublicCardController::class)->name('public.cards.show');
 
     Route::middleware(['auth:sanctum', EnsureCurrentSession::class])->group(function () {
+        Route::get('/wallet/providers', [AppleWalletController::class, 'providers'])->name('wallet.providers');
+        Route::get('/wallet/apple/form-token', [AppleWalletController::class, 'formToken'])->name('wallet.apple.form-token');
+        Route::post('/cards/{card}/wallet/apple', [AppleWalletController::class, 'issue'])
+            ->whereUuid('card')->middleware('throttle:apple-wallet')->name('cards.wallet.apple');
+
         Route::prefix('cards/{card}/assets')->whereUuid('card')->scopeBindings()->name('cards.assets.')->group(function () {
             Route::get('/', [CardAssetController::class, 'index'])->name('index');
             Route::post('/', [CardAssetController::class, 'store'])->name('store');
