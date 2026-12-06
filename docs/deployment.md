@@ -540,10 +540,10 @@ eligible cards rather than recreating the badge.
 
 The Free and Pro catalogue lives in `apps/api/config/entitlements.php`.
 Its limits and planned premium capabilities describe the product, not what
-is currently enforced or implemented. Future entitlement API responses
-should expose configured limits separately from effective restrictions
-and compute actions such as `can_create` using the same enforcement state
-as the write path. Expose only implemented capabilities as available.
+is currently enforced or implemented. The entitlement API reports
+configured limits separately from effective restrictions and computes
+`can_create` using the same rule as the write path. It exposes only
+implemented capabilities as available.
 
 Commercial enforcement defaults off. Slice 1 adds no enforcement consumers,
 Checkout routes, entitlement grant endpoints or Stripe dependencies. The
@@ -651,3 +651,45 @@ profiles, RSC navigation, assets, images, downloads or Wallet redirects,
 and that a fresh request flips from 200 to 404 and back after restoration.
 Local verification does not establish live CDN behavior. Owner CRUD,
 analytics and authenticated editor previews retain their existing authorization.
+
+### Authenticated entitlement API and dashboard
+
+`GET /api/v1/me/entitlements` uses the current Sanctum session. It does
+not accept an account selector. Responses use `Cache-Control: private,
+no-store`; the endpoint performs no entitlement or archive writes.
+
+| Field in `data` | Type and meaning |
+| --- | --- |
+| `plan` | `free` or `pro`: the effective plan at one UTC evaluation time. |
+| `enforcement_enabled` | Boolean: whether commercial restrictions are enabled. |
+| `cards.total` | Nonnegative integer: all owned cards, including archived cards and drafts. |
+| `cards.non_archived`, `cards.archived` | Nonnegative integers: effective counts that sum to `total`. Non-archived does not imply published. |
+| `cards.creation_limit`, `cards.non_archived_limit` | Integers: configured plan allowances, not a cap on the reported counts. |
+| `cards.can_create` | Boolean: the current result of the same total-count rule used for creates. Always true when enforcement is off. |
+| `transition.status` | `none`, `scheduled`, `active`, or `expired`. A notice period does not grant Pro or increase the creation allowance. |
+| `transition.expires_at` | UTC ISO 8601 timestamp, or `null` when no transition is recorded. |
+| `features` | Object keyed by implemented capability, with boolean flags. Planned premiums are omitted, even for Pro. |
+
+Coverage, counts and retained candidates are fetched in one PostgreSQL
+statement, without row locks. The private card resource includes
+`archived_at` (persisted UTC timestamp or null) and `effective_archived`
+(boolean). An excess card can be effectively archived before that
+timestamp exists. The private list uses one shared owner projection per
+page, not one query per card. Public card JSON exposes neither field.
+
+The dashboard uses the API's capacity result and does not infer status
+from plan limits. With enforcement off, it keeps the existing card count
+and create action, hides plan and quota messaging, and still labels
+persisted archives. Archived cards keep authenticated editing and preview,
+but do not show live link or Wallet actions. Navigation back from an edit
+or deletion, pagination and the existing dashboard session refresh on
+focus obtain fresh state; an idle tab is not continuously polled.
+Separate reads may observe different committed states if a mutation lands
+between them. Creation always rechecks capacity on the server.
+
+A create rejected with HTTP 409 and `code: "card_quota_exceeded"` keeps the
+draft input, announces the quota error, and refreshes eligibility without
+resubmitting the write. If the refresh fails, a known rejected draft stays
+blocked until a successful check; existing card management is not blocked
+by an unavailable entitlement request. No Checkout or upgrade action is
+introduced.

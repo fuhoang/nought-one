@@ -181,12 +181,16 @@ test('published card archive and restore invalidate pages, client navigation, do
   await expect(page.getByLabel('Display name')).toHaveValue(card.display_name);
   await expect(page.getByRole('img', { name: `Portrait of ${card.display_name}` })).toBeVisible();
   await page.getByRole('link', { name: 'Back to cards' }).click();
-  await page.getByRole('link', { name: /View public card/ }).click();
-  await expect(page.getByRole('heading', { name: /This connection/ })).toBeVisible();
+  const entry = page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: card.display_name }) });
+  await expect(entry.getByText('Archived', { exact: true })).toBeVisible();
+  await expect(entry.getByRole('link', { name: /View public card/ })).toHaveCount(0);
 
   setFixtureArchive(card, false);
-  expect((await page.reload())?.status()).toBe(200);
+  await page.reload();
+  await entry.getByRole('link', { name: /View public card/ }).click();
+  await expect(page).toHaveURL(`${site}${path}`);
   await expect(page.getByRole('heading', { name: card.display_name })).toBeVisible();
+  expect((await page.reload())?.status()).toBe(200);
   for (const url of urls) expect((await page.request.get(url)).status()).toBe(200);
 });
 

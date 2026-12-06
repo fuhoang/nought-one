@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\AccountEntitlement;
 use App\Models\Card;
 use App\Models\User;
+use App\Support\PlanId;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Exceptions\HttpResponseException;
 
@@ -15,6 +16,12 @@ final class CardCapacity
         private readonly CardAvailability $availability,
     ) {}
 
+    public function canCreate(PlanId $plan, int $total): bool
+    {
+        return ! $this->entitlements->enforcementEnabled()
+            || $total < $this->entitlements->limitsAndCatalogue($plan)['creation_limit'];
+    }
+
     /** @param array<string, mixed> $attributes */
     public function create(User $owner, array $attributes): Card
     {
@@ -23,8 +30,7 @@ final class CardCapacity
             $cards = $lockedOwner->cards();
             $total = $cards->count();
 
-            if ($this->entitlements->enforcementEnabled()
-                && $total >= $this->entitlements->limitsAndCatalogue($plan)['creation_limit']) {
+            if (! $this->canCreate($plan, $total)) {
                 throw new HttpResponseException(response()->json([
                     'message' => 'You have reached your card limit.',
                     'code' => 'card_quota_exceeded',

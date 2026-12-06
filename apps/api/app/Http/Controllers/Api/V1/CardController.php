@@ -11,6 +11,7 @@ use App\Models\User;
 use App\Services\CardAssetService;
 use App\Services\CardAvailability;
 use App\Services\CardCapacity;
+use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
@@ -22,27 +23,31 @@ use Illuminate\Validation\ValidationException;
 
 class CardController extends Controller
 {
-    public function index(Request $request): AnonymousResourceCollection
+    public function index(Request $request, CardAvailability $availability): AnonymousResourceCollection
     {
         Gate::authorize('viewAny', Card::class);
 
         $request->validate(['page' => ['sometimes', 'integer', 'min:1']]);
 
-        return CardResource::collection(
-            $request->user()->cards()->latest()->orderByDesc('id')->paginate(15)
-        );
+        $owner = $request->user();
+        $cards = $owner->cards()->latest()->orderByDesc('id')->paginate(15);
+        $availability->annotateOwnerCards($owner, $cards, CarbonImmutable::now('UTC'));
+
+        return CardResource::collection($cards);
     }
 
-    public function store(StoreCardRequest $request, CardCapacity $capacity): JsonResponse
+    public function store(StoreCardRequest $request, CardCapacity $capacity, CardAvailability $availability): JsonResponse
     {
         $card = $this->persistCard(fn (): Card => $capacity->create($request->user(), $request->validated()));
+        $availability->annotateOwnerCards($request->user(), [$card], CarbonImmutable::now('UTC'));
 
         return (new CardResource($card->load(['links', 'assets'])))->response()->setStatusCode(201);
     }
 
-    public function show(Card $card): CardResource
+    public function show(Request $request, Card $card, CardAvailability $availability): CardResource
     {
         Gate::authorize('view', $card);
+        $availability->annotateOwnerCards($request->user(), [$card], CarbonImmutable::now('UTC'));
 
         return new CardResource($card->load(['links', 'assets']));
     }
@@ -55,6 +60,7 @@ class CardController extends Controller
 
             return $current;
         }));
+        $availability->annotateOwnerCards($request->user(), [$card], CarbonImmutable::now('UTC'));
 
         return new CardResource($card->load(['links', 'assets']));
     }

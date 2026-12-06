@@ -13,6 +13,7 @@ use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use stdClass;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class CardAvailability
@@ -37,9 +38,7 @@ final class CardAvailability
         }
 
         // One PostgreSQL statement observes identity, entitlement and ordering at the same MVCC snapshot.
-        $candidates = $this->rankedCandidates($query->getConnection())
-            ->whereColumn('candidate.user_id', 'cards.user_id')
-            ->limit(max(array_column(config('entitlements.plans'), 'non_archived_limit')));
+        $candidates = $this->snapshotCandidates($query->getConnection(), 'cards.user_id');
         $card = $query->leftJoin('account_entitlements as coverage', 'coverage.user_id', '=', 'cards.user_id')
             ->selectRaw('row_to_json(coverage) as coverage_snapshot')
             ->selectRaw('array_to_json(ARRAY('.$candidates->toSql().')) as retention_snapshot', $candidates->getBindings())
@@ -48,14 +47,50 @@ final class CardAvailability
             return null;
         }
 
-        $snapshot = json_decode($card->coverage_snapshot ?? 'null', true, flags: JSON_THROW_ON_ERROR);
-        $coverage = $snapshot === null ? null : (new AccountEntitlement)->newFromBuilder($snapshot);
-        $retained = json_decode($card->retention_snapshot, true, flags: JSON_THROW_ON_ERROR);
+        $retained = $this->snapshotRetained($card->retention_snapshot, $this->snapshotCoverage($card->coverage_snapshot), $at);
         unset($card->coverage_snapshot, $card->retention_snapshot);
 
-        $limit = $this->commercialLimit($coverage, $at);
+        return $retained === null || in_array($card->id, $retained, true) ? $card : null;
+    }
 
-        return $limit === null || in_array($card->id, array_slice($retained, 0, $limit), true) ? $card : null;
+    /** @return array{coverage: ?AccountEntitlement, total: int, non_archived: int, retained_ids: list<string>|null} */
+    public function ownerSnapshot(User $owner, CarbonImmutable $at): array
+    {
+        $connection = $owner->getConnection();
+        $counts = $connection->table('cards')->whereColumn('cards.user_id', 'users.id')
+            ->selectRaw('count(*) as total, count(*) FILTER (WHERE archived_at IS NULL) as non_archived');
+        $query = $owner->newQuery()->whereKey($owner->id)->toBase()
+            ->leftJoin('account_entitlements as coverage', 'coverage.user_id', '=', 'users.id')
+            ->joinLateral($counts, 'counts')
+            ->select('counts.total', 'counts.non_archived')
+            ->selectRaw('row_to_json(coverage) as coverage_snapshot');
+
+        if ($this->entitlements->enforcementEnabled()) {
+            $candidates = $this->snapshotCandidates($connection, 'users.id');
+            $query->selectRaw('array_to_json(ARRAY('.$candidates->toSql().')) as retention_snapshot', $candidates->getBindings());
+        }
+
+        /** @var stdClass $row */
+        $row = $query->firstOrFail();
+        $coverage = $this->snapshotCoverage($row->coverage_snapshot);
+        $retained = $this->snapshotRetained($row->retention_snapshot ?? null, $coverage, $at);
+
+        return [
+            'coverage' => $coverage,
+            'total' => (int) $row->total,
+            'non_archived' => $retained === null ? (int) $row->non_archived : count($retained),
+            'retained_ids' => $retained,
+        ];
+    }
+
+    /** @param iterable<Card> $cards */
+    public function annotateOwnerCards(User $owner, iterable $cards, CarbonImmutable $at): void
+    {
+        $retained = $this->entitlements->enforcementEnabled() ? $this->ownerSnapshot($owner, $at)['retained_ids'] : null;
+        foreach ($cards as $card) {
+            $card->effective_archived = $card->archived_at !== null
+                || ($retained !== null && ! in_array($card->id, $retained, true));
+        }
     }
 
     public function reconcile(User $owner): int
@@ -162,6 +197,27 @@ final class CardAvailability
             ->orderByDesc('candidate.is_published')
             ->orderBy('candidate.created_at')
             ->orderBy('candidate.id');
+    }
+
+    private function snapshotCandidates(Connection $connection, string $ownerColumn): Builder
+    {
+        return $this->rankedCandidates($connection)->whereColumn('candidate.user_id', $ownerColumn)
+            ->limit(max(array_column(config('entitlements.plans'), 'non_archived_limit')));
+    }
+
+    private function snapshotCoverage(?string $json): ?AccountEntitlement
+    {
+        $snapshot = json_decode($json ?? 'null', true, flags: JSON_THROW_ON_ERROR);
+
+        return $snapshot === null ? null : (new AccountEntitlement)->newFromBuilder($snapshot);
+    }
+
+    /** @return list<string>|null */
+    private function snapshotRetained(?string $json, ?AccountEntitlement $coverage, CarbonImmutable $at): ?array
+    {
+        $limit = $this->commercialLimit($coverage, $at);
+
+        return $limit === null ? null : array_slice(json_decode($json, true, flags: JSON_THROW_ON_ERROR), 0, $limit);
     }
 
     private function commercialLimit(?AccountEntitlement $coverage, CarbonImmutable $at): ?int

@@ -12,6 +12,31 @@ export function png(color: 'light' | 'dark', size = 128): Buffer {
 }
 
 export function setFixtureArchive(card: CardFixture, archive: boolean): void {
+  runCardFixture(card, String.raw`
+    $availability = $app->make(App\Services\CardAvailability::class);
+    if ($argv[3] === 'archive') {
+        $availability->archive($card->user, $card->id);
+    } else {
+        $availability->restore($card->user, $card->id);
+    }
+  `, archive ? 'archive' : 'restore');
+}
+
+export function setFixtureCoverage(card: CardFixture, coverage: 'pro' | 'expired'): void {
+  runCardFixture(card, String.raw`
+    $connection->transaction(function () use ($card, $argv) {
+        $owner = $card->user()->lockForUpdate()->firstOrFail();
+        $now = Carbon\CarbonImmutable::now('UTC');
+        $entitlement = $owner->accountEntitlement()->first() ?? new App\Models\AccountEntitlement();
+        $owner->accountEntitlement()->save($entitlement->forceFill([
+            'coverage_starts_at' => $now->subWeek(),
+            'paid_through_at' => $argv[3] === 'pro' ? $now->addWeek() : $now->subSecond(),
+        ]));
+    });
+  `, coverage);
+}
+
+function runCardFixture(card: CardFixture, operation: string, value: string): void {
   const script = String.raw`
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
@@ -19,17 +44,11 @@ export function setFixtureArchive(card: CardFixture, archive: boolean): void {
     $connection = $app['db']->connection();
     if (! $app->environment('testing') || $connection->getDriverName() !== 'pgsql'
         || $connection->getDatabaseName() !== 'nought_one_e2e') {
-        throw new RuntimeException('Archive fixtures require the isolated browser database.');
+        throw new RuntimeException('Card fixtures require the isolated browser database.');
     }
     $card = App\Models\Card::query()->whereKey($argv[1])->where('slug', $argv[2])->firstOrFail();
-    $availability = $app->make(App\Services\CardAvailability::class);
-    if ($argv[3] === 'archive') {
-        $availability->archive($card->user, $card->id);
-    } else {
-        $availability->restore($card->user, $card->id);
-    }
-  `;
-  const args = ['-r', script, '--', card.id, card.slug, archive ? 'archive' : 'restore'];
+  ` + operation;
+  const args = ['-r', script, '--', card.id, card.slug, value];
   if (process.env.E2E_PHP_CONTAINER) {
     execFileSync('docker', ['exec', '-w', '/app', process.env.E2E_PHP_CONTAINER, 'php', ...args]);
   } else {
