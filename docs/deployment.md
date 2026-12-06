@@ -539,18 +539,29 @@ eligible cards rather than recreating the badge.
 ## Subscription entitlement foundation
 
 The Free and Pro catalogue lives in `apps/api/config/entitlements.php`.
-Its limits and planned premium capabilities describe the product, not what
-is currently enforced or implemented. The entitlement API reports
-configured limits separately from effective restrictions and computes
-`can_create` using the same rule as the write path. It exposes only
-implemented capabilities as available.
+Free allows two total cards for creation and two non-archived cards; Pro
+allows ten of each. All owned cards, including drafts and archives, count
+toward creation. The planned UK prices (£4.99 per month and £39.99 per year)
+are future billing configuration, not different access plans. The API
+reports configured limits separately from effective restrictions and uses
+the same rule as the write path for `can_create`. A missing capability flag
+means unavailable.
+Existing Free capabilities remain available; the planned Pro capabilities
+are not implemented or advertised by the foundation.
 
-Commercial enforcement defaults off. Slice 1 adds no enforcement consumers,
-Checkout routes, entitlement grant endpoints or Stripe dependencies. The
-additive migration does not backfill account entitlements or start a notice
-period. No entitlement row means Free. Paid coverage, renewal grace and
-existing-account transition windows use inclusive starts and exclusive UTC
-ends. Suspension and revocation are current holds, not scheduled dates.
+Leave `ENTITLEMENT_ENFORCEMENT_ENABLED` unset or `false` when integrating
+the foundation. There are no Checkout routes, entitlement grant endpoints
+or Stripe dependencies. The additive migrations do not backfill paid
+coverage, start notice periods or archive cards.
+
+An optional, UUID-keyed `account_entitlements` row holds trusted local
+coverage, renewal grace, holds and a separate transition window. No row
+means Free. Paid coverage starts inclusively and expires exclusively in
+UTC. A failed first payment cannot grant grace; an eligible failed renewal
+ends at the original paid boundary plus seven days (168 hours), never
+seven days from a retry. Suspension and revocation override paid access.
+Cancellation should stop future renewal without shortening the paid
+window; this release does not write Stripe cancellation state.
 
 Future trusted billing writers must acquire the user row lock first,
 verify paid coverage and the renewal that failed, and preserve the original
@@ -592,9 +603,19 @@ distinction under the owner lock before replacing prior coverage or
 materializing a billing downgrade; the current local resolver cannot
 infer unconfirmed paid periods.
 
-Roll back the selection migration before removing the archive schema.
-Those rollbacks remove selections and archive markers, not cards or
-related content, and would discard prior archive decisions.
+Apply the additive schema before starting the new API image. The old image
+does not depend on the new tables or nullable column. PostgreSQL can
+lock writes while adding the card constraints and indexes; check table
+size and rehearse migration timing before scheduling a live deployment.
+If application recovery is needed while enforcement is off, prefer
+restoring the previous tested image and leaving the additive schema in
+place. Disable writes and review
+state and exposure before any image rollback after activation: an older
+image does not honor archives or entitlements. Dropping the new schema
+loses paid coverage, grace and notice history, retention choices and
+archive decisions. It is not the default production recovery strategy.
+For disposable schema rollback, remove retention selections before the
+referenced archive schema; existing card content and related rows are separate.
 
 ### Authentication technical debt
 
@@ -693,3 +714,64 @@ resubmitting the write. If the refresh fails, a known rejected draft stays
 blocked until a successful check; existing card management is not blocked
 by an unavailable entitlement request. No Checkout or upgrade action is
 introduced.
+
+### Integration verification and commercial handoff
+
+Use the local and container workflows in [CI](ci.md) and the
+[isolated production-image procedure](#isolated-production-image-tests).
+Run fresh migrations and the complete PHPUnit suite on disposable
+PostgreSQL. The entitlement migration upgrade test rebuilds the pre-feature
+schema inside a test transaction, adds an over-limit fixture with a
+published card, links, asset references, appearance and analytics, then
+verifies that the additive migrations preserve those rows and leave creation
+available with enforcement off. Run
+`vendor/bin/phpunit tests/Feature/Cards/CardQuotaConcurrencyTest.php` to
+verify the owner-lock and public-read cases with independent connections.
+
+Build the production frontend and run the full desktop/mobile suite with
+`ENTITLEMENT_ENFORCEMENT_ENABLED=false npm run test:e2e` in the isolated
+host harness. Separately run
+`ENTITLEMENT_ENFORCEMENT_ENABLED=true npm run test:e2e -- tests/entitlements.spec.ts`
+against the isolated host API. The external container harness runs the
+default-off suite; its Wallet-QR token cases run in the host harness with
+ephemeral keys. Neither browser run should point to deployed services.
+
+Slice 6 candidate verification: 16 fresh migrations; 397 PHPUnit tests
+and 2,492 assertions on both host and container, including 16 concurrency
+cases. One complete default-off host browser run passed 132 of 138 cases
+(six enforcement-only skips). The isolated enforcement-on run passed 10
+of 12 (two default-off skips). The complete container browser run passed
+128 of 138 (the same six plus four host-key Wallet cases). No failures,
+retries or flaky cases were recorded. Image builds, non-root runtime
+checks, HTTP smoke, graceful shutdown and all four release-script tests
+also passed. These are local results, not deployed verification.
+
+| Follow-on work | Extension point and constraint |
+| --- | --- |
+| Archive management | Reuse `CardAvailability` for authorized selection, explicit restore and atomic swap. The current operations are internal; add owner-scoped API/UI only in the approved follow-on. |
+| Premium appearance | Start with `CardAppearance`, the authenticated editor and the public resource/renderers. Check the catalogue server-side, separate saved settings from public fallbacks, and only expose a flag once its feature is implemented. Cover branding removal, new templates and custom colours separately. |
+| Premium QR | Extend the current PNG generator and authorized asset path for validated colours and logo composition; retain the existing Free PNG and recheck scan readability. |
+| Premium analytics | Extend event collection and aggregation with an approved 90-day retention policy and stable link attribution. Pruned events and unlabelled historical clicks cannot be recovered. |
+| Stripe and Portal | Use hosted Checkout and Customer Portal and keep environment-specific price mappings out of the catalogue. Verified, idempotent webhooks and reconciliation must write authoritative paid coverage and handle late, repeated and out-of-order deliveries. Production can reuse its scheduler; staging needs a manual path unless separately approved. |
+
+Future billing mutations lock the owner row **before** reading coverage,
+selection or cards and keep local changes in the same transaction. Do not
+hold that lock across Stripe or storage requests. A trusted writer must
+compare prior and verified incoming period history under the lock before
+materializing a downgrade: a late contiguous renewal must not freeze an
+incorrect archive decision. Once a lapse is established, apply the
+retention decision before another mutation can change its ordering. Paid
+reactivation does not automatically restore archived cards.
+
+Integrating the disabled foundation is separate from activating it.
+Staging deployment and live CDN/cache verification still require separate
+approval and evidence. Before commercial activation, obtain an approved
+aggregate inventory (affected account count is currently unknown), deliver
+customer notices and a retention-selection workflow, and explicitly
+start each affected account's 30-day transition. Confirm the reconciliation
+and support procedures before its deadline. Complete Stripe merchant
+verification, UK VAT/tax review and the terms, cancellation and refund
+disclosures before live payments. Decide on database backups/PITR, an
+isolated restore rehearsal and external uptime monitoring; these remain
+deferred, not provisioned by the foundation. The existing Sanctum token
+schema issue is separate from the verified browser-session flow.
