@@ -11,6 +11,35 @@ export function png(color: 'light' | 'dark', size = 128): Buffer {
   return execFileSync(executable, [...args, '-r', `$im=imagecreatetruecolor(${size},${size}); $c=imagecolorallocate($im,${color === 'light' ? '225,225,220' : '45,45,45'}); imagefill($im,0,0,$c); imagepng($im);`]);
 }
 
+export function setFixtureArchive(card: CardFixture, archive: boolean): void {
+  const script = String.raw`
+    require 'vendor/autoload.php';
+    $app = require 'bootstrap/app.php';
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $connection = $app['db']->connection();
+    if (! $app->environment('testing') || $connection->getDriverName() !== 'pgsql'
+        || $connection->getDatabaseName() !== 'nought_one_e2e') {
+        throw new RuntimeException('Archive fixtures require the isolated browser database.');
+    }
+    $card = App\Models\Card::query()->whereKey($argv[1])->where('slug', $argv[2])->firstOrFail();
+    $availability = $app->make(App\Services\CardAvailability::class);
+    if ($argv[3] === 'archive') {
+        $availability->archive($card->user, $card->id);
+    } else {
+        $availability->restore($card->user, $card->id);
+    }
+  `;
+  const args = ['-r', script, '--', card.id, card.slug, archive ? 'archive' : 'restore'];
+  if (process.env.E2E_PHP_CONTAINER) {
+    execFileSync('docker', ['exec', '-w', '/app', process.env.E2E_PHP_CONTAINER, 'php', ...args]);
+  } else {
+    execFileSync('php', args, {
+      cwd: '../api',
+      env: { ...process.env, APP_ENV: 'testing', DB_CONNECTION: 'pgsql', DB_DATABASE: 'nought_one_e2e', DB_URL: '' },
+    });
+  }
+}
+
 export const test = base.extend<{ session: Session }>({
   session: async ({}, provide) => {
     const api = await request.newContext({ baseURL: 'http://localhost:8011', extraHTTPHeaders: { Accept: 'application/json', Origin: 'http://localhost:3011' } });

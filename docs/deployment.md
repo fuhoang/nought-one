@@ -583,10 +583,9 @@ intent and existing archive timestamps. The command
 `php artisan cards:reconcile-archives` is not scheduled and is a no-op
 when enforcement is off. It has not been run against deployed data.
 
-Public routes do not consume the availability service until Slice 4.
-That integration must reject persisted archives even when enforcement is
-off, and apply the effective retention set at expiry without writing on
-public reads. A future billing writer needs authoritative period bounds,
+Public routes reject persisted archives even when enforcement is off and
+apply the effective retention set at expiry without writing archive or
+selection state. A future billing writer needs authoritative period bounds,
 payment or renewal-failure evidence, and coverage history sufficient to
 tell a late contiguous renewal from a genuine lapse. Resolve that
 distinction under the owner lock before replacing prior coverage or
@@ -607,3 +606,48 @@ isolated request process. This verifies overlapping card transactions,
 not bearer-token authentication. Investigate token issuance and a
 UUID-compatible migration separately; the current session authentication
 and token schema are unchanged.
+
+### Public card availability and caching
+
+Laravel checks publication, persistent archive state and, when enabled,
+the effective retained set on each public authorization. Paid coverage,
+grace and notice use their existing exclusive UTC end boundaries. No
+scheduler run is required. The read uses one PostgreSQL statement for
+identity, publication, archive state, coverage and the ordered retention
+candidates; ordinary profile authorization does not lock the owner.
+Events take shared owner and card locks in that order and check availability
+and current visible-link eligibility before inserting. The event payload
+still identifies only the event type, not an individual link.
+
+| Entry point | Availability and cache contract |
+| --- | --- |
+| Laravel `GET/HEAD /api/v1/public/cards/{slug}` | Authorize current identity and availability before serializing; generic no-store 404 when unavailable. |
+| Laravel `GET/HEAD /api/v1/public/cards/{slug}/assets/{asset}` | Check availability and the card-scoped asset ID before opening storage; private, no-store streaming or 404. |
+| Laravel `POST /api/v1/public/cards/{slug}/events` | Existing origin, payload and throttle checks; availability before insert; valid submissions to unavailable cards return 404 with no event. |
+| Laravel `GET /api/v1/public/wallet/qr/{slug?}`, Next `/w/{token}` and `/c/{slug}?w=…` | Resolve an authenticated, identity-bound token and revalidate the UUID and slug at the destination. No-store redirect or card response; unavailable returns 404. |
+| Laravel `POST /api/v1/cards/{card}/wallet/apple` | Existing owner, session, CSRF and provider checks plus availability before building a pass. No-store; unavailable returns 404. |
+| Next `GET/HEAD /c/{slug}` and metadata | The proxy checks upstream before streaming and rewrites known 404s to the branded unavailable route. The dynamic render and metadata use a no-store fetch, deduplicated only within that render. Missing cards expose no profile metadata. Upstream failures show recovery UI rather than a false 404. |
+| Next `/c/{slug}/qr.png`, `/contact.vcf`, `/opengraph-image` under the card path | Each handler fetches current public state before generating output; no-store 404 for unavailability, 503 for upstream failure. |
+
+The ordinary Laravel read is authorized at its SQL snapshot, using a UTC
+evaluation time captured for that check. A request authorized just before
+a concurrent archive commits can already be loading related data or
+streaming. Next's HEAD check and render fetch are separate: if the card
+changes during that request, the render still rechecks before exposing
+profile data, but a streamed status already sent cannot be changed.
+Subsequent requests observe the committed state. No database locks are held
+across object storage, rendering or downloads.
+
+R2 objects are private. Public and owner asset responses stream through
+Laravel; the application does not issue signed asset URLs or redirect to
+R2, so there is no signed-URL validity window to configure. Content already
+delivered, an open page, downloaded QR/vCard/assets and installed passes
+cannot be recalled. A QR or installed pass can still exist; its live
+destination is reauthorized on the next visit.
+
+Keep both positive and negative responses out of shared caches. Verify
+on staging that Cloudflare and Railway do not override no-store for public
+profiles, RSC navigation, assets, images, downloads or Wallet redirects,
+and that a fresh request flips from 200 to 404 and back after restoration.
+Local verification does not establish live CDN behavior. Owner CRUD,
+analytics and authenticated editor previews retain their existing authorization.

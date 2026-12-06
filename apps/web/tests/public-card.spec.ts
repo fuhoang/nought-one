@@ -1,7 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { readFile, writeFile, rm } from 'node:fs/promises';
 import QRCode from 'qrcode';
-import { test, expect, png } from './support/fixtures';
+import { test, expect, png, setFixtureArchive } from './support/fixtures';
 
 const site = 'http://localhost:3011';
 
@@ -139,6 +139,55 @@ test('unavailable cards render a readable error state', async ({ page }) => {
   expect(response?.status()).toBe(404);
   await expect(page.getByRole('heading', { name: /This connection/ })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Save contact' })).toHaveCount(0);
+});
+
+test('published card archive and restore invalidate pages, client navigation, downloads and assets', async ({ page, session }) => {
+  const { card, mutate } = session;
+  const upload = await mutate('POST', `/api/v1/cards/${card.id}/assets`, undefined, {
+    type: 'avatar', file: { name: 'avatar.png', mimeType: 'image/png', buffer: png('light') },
+  });
+  expect(upload.status()).toBe(201);
+  const asset = `http://localhost:8011/api/v1/public/cards/${card.slug}/assets/${(await upload.json()).data.id}`;
+  const path = `/c/${card.slug}`;
+  const urls = [asset, ...['/qr.png', '/contact.vcf', '/opengraph-image'].map(suffix => path + suffix)];
+  const published = await page.goto(path);
+  expect(published?.status()).toBe(200);
+  expect(published?.headers()['cache-control']).toContain('no-store');
+  await expect(page.getByRole('heading', { name: card.display_name })).toBeVisible();
+  for (const url of urls) {
+    const response = await page.request.get(url);
+    expect(response.status()).toBe(200);
+    expect(response.headers()['cache-control']).toContain('no-store');
+  }
+
+  setFixtureArchive(card, true);
+  const archived = await page.reload();
+  expect(archived?.status()).toBe(404);
+  expect(archived?.headers()['cache-control']).toContain('no-store');
+  await expect(page.getByRole('heading', { name: /This connection/ })).toBeVisible();
+  await expect(page.locator('link[rel="canonical"], meta[property="og:title"], meta[property="og:image"]')).toHaveCount(0);
+  for (const url of urls) {
+    const response = await page.request.get(url);
+    expect(response.status()).toBe(404);
+    expect(response.headers()['cache-control']).toContain('no-store');
+    expect(await response.text()).not.toContain(card.display_name);
+  }
+
+  await page.goto('/login');
+  await page.getByLabel('Email', { exact: true }).fill(session.email);
+  await page.getByLabel('Password', { exact: true }).fill(session.password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByRole('link', { name: `Edit card for ${card.display_name}` }).click();
+  await expect(page.getByLabel('Display name')).toHaveValue(card.display_name);
+  await expect(page.getByRole('img', { name: `Portrait of ${card.display_name}` })).toBeVisible();
+  await page.getByRole('link', { name: 'Back to cards' }).click();
+  await page.getByRole('link', { name: /View public card/ }).click();
+  await expect(page.getByRole('heading', { name: /This connection/ })).toBeVisible();
+
+  setFixtureArchive(card, false);
+  expect((await page.reload())?.status()).toBe(200);
+  await expect(page.getByRole('heading', { name: card.display_name })).toBeVisible();
+  for (const url of urls) expect((await page.request.get(url)).status()).toBe(200);
 });
 
 

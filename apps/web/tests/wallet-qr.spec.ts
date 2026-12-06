@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { test, expect } from './support/fixtures';
+import { test, expect, setFixtureArchive } from './support/fixtures';
 
 test.skip(process.env.E2E_EXTERNAL_SERVERS === '1', 'Uses the ephemeral key shared with the host test API.');
 
@@ -25,6 +25,13 @@ test('the Wallet destination rejects reassignment after issuing a redirect', asy
   expect(valid?.headers()['referrer-policy']).toBe('no-referrer');
   expect(valid?.headers()['x-middleware-request-x-nought-wallet-card']).toBeUndefined();
   await expect(page.getByRole('heading', { name: card.display_name })).toBeVisible();
+
+  setFixtureArchive(card, true);
+  expect((await page.request.get(entry, { maxRedirects: 0 })).status()).toBe(404);
+  expect((await page.goto(destination))?.status()).toBe(404);
+  await expect(page.getByRole('heading', { name: /This connection/ })).toBeVisible();
+  setFixtureArchive(card, false);
+  expect((await page.goto(destination))?.status()).toBe(200);
 
   expect((await mutate('PATCH', `/api/v1/cards/${card.id}`, { slug: `${card.slug}-moved` })).status()).toBe(200);
   const replacement = await mutate('POST', '/api/v1/cards', {

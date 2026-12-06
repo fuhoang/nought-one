@@ -208,6 +208,63 @@ class CardQuotaConcurrencyTest extends TestCase
         $this->assertEqualsCanonicalizing($published->pluck('id')->all(), $owner->cards()->whereNull('archived_at')->pluck('id')->all());
     }
 
+    #[DataProvider('publicStateChanges')]
+    public function test_public_read_sees_a_committed_snapshot_without_waiting_for_the_owner_lock(string $change, int $before, int $after): void
+    {
+        $owner = User::factory()->create();
+        $target = Card::factory()->for($owner)->published()->create();
+        $availability = app(CardAvailability::class);
+        if ($change === 'restore') {
+            $availability->archive($owner, $target->id);
+        }
+        if ($change === 'swap') {
+            $replacement = Card::factory()->for($owner)->published()->create();
+            $availability->archive($owner, $replacement->id);
+        }
+        if (in_array($change, ['reconcile', 'revoke'], true)) {
+            Card::factory()->for($owner)->published()->count(2)->create(['created_at' => now()->subDay()]);
+            if ($change === 'revoke') {
+                $coverage = $this->grantCoverage($owner);
+            }
+        }
+
+        $this->lockOwner($owner);
+        match ($change) {
+            'archive' => $availability->archive($owner, $target->id),
+            'restore' => $availability->restore($owner, $target->id),
+            'swap' => $availability->swap($owner, $target->id, $replacement->id),
+            'unpublish' => $target->update(['is_published' => false]),
+            'reconcile' => $availability->reconcile($owner),
+            'revoke' => $coverage->forceFill(['revoked_at' => now()])->save(),
+        };
+        $this->assertSame($before, $this->finishRequest($this->startRequest($owner, $target->slug, 'public-read'))['status']);
+        DB::commit();
+
+        $this->assertSame($after, $this->finishRequest($this->startRequest($owner, $target->slug, 'public-read'))['status']);
+    }
+
+    public static function publicStateChanges(): array
+    {
+        return [
+            ['archive', 200, 404], ['restore', 404, 200], ['swap', 200, 404],
+            ['unpublish', 200, 404], ['reconcile', 404, 404], ['revoke', 200, 404],
+        ];
+    }
+
+    public function test_event_waiting_for_archive_does_not_insert_after_archive_commits(): void
+    {
+        $owner = User::factory()->create();
+        $card = Card::factory()->for($owner)->published()->create();
+        $this->lockOwner($owner);
+        app(CardAvailability::class)->archive($owner, $card->id);
+        $event = $this->startRequest($owner, $card->slug, 'public-event');
+        $this->waitForOwnerLock($event);
+        DB::commit();
+
+        $this->assertSame(404, $this->finishRequest($event)['status']);
+        $this->assertSame(0, $card->events()->count());
+    }
+
     private function grantCoverage(User $user): AccountEntitlement
     {
         $at = CarbonImmutable::now('UTC');
@@ -259,13 +316,23 @@ class CardQuotaConcurrencyTest extends TestCase
                 }
                 exit;
             }
-            $isCreation = $operation === 'create';
-            $request = Illuminate\Http\Request::create($isCreation ? '/api/v1/cards' : '/api/v1/cards/'.$target, $isCreation ? 'POST' : 'PATCH', [], [], [], [
+            $public = in_array($operation, ['public-read', 'public-event'], true);
+            [$path, $method, $payload] = match ($operation) {
+                'public-read' => ['/api/v1/public/cards/'.$target, 'GET', null],
+                'public-event' => ['/api/v1/public/cards/'.$target.'/events', 'POST', ['event_type' => 'view']],
+                'create' => ['/api/v1/cards', 'POST', ['slug' => $target, 'display_name' => 'Concurrent card']],
+                default => ['/api/v1/cards/'.$target, 'PATCH', ['is_published' => true]],
+            };
+            $app['config']->set('cors.allowed_origins', ['http://localhost:3000']);
+            $request = Illuminate\Http\Request::create($path, $method, [], [], [], [
                 'HTTP_ACCEPT' => 'application/json',
                 'CONTENT_TYPE' => 'application/json',
-            ], json_encode($isCreation ? ['slug' => $target, 'display_name' => 'Concurrent card'] : ['is_published' => true], JSON_THROW_ON_ERROR));
+                'HTTP_ORIGIN' => $public ? 'http://localhost:3000' : '',
+            ], $payload === null ? null : json_encode($payload, JSON_THROW_ON_ERROR));
             $app->instance('request', $request);
-            $app['auth']->guard('web')->setUser(App\Models\User::query()->findOrFail($userId));
+            if (! $public) {
+                $app['auth']->guard('web')->setUser(App\Models\User::query()->findOrFail($userId));
+            }
             $response = $kernel->handle($request);
             $kernel->terminate($request, $response);
             echo json_encode(['status' => $response->getStatusCode(), 'body' => json_decode($response->getContent(), true)], JSON_THROW_ON_ERROR);
@@ -294,7 +361,7 @@ class CardQuotaConcurrencyTest extends TestCase
         do {
             DB::selectOne('select pg_stat_clear_snapshot()');
             $waiting = DB::selectOne(
-                "select 1 from pg_stat_activity where application_name = ? and wait_event_type = 'Lock' and query ilike '%for update%'",
+                "select 1 from pg_stat_activity where application_name = ? and wait_event_type = 'Lock' and (query ilike '%for update%' or query ilike '%for share%')",
                 [$workerName],
             );
             if ($waiting !== null) {

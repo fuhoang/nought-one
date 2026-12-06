@@ -4,6 +4,7 @@ namespace Tests\Feature\Cards;
 
 use App\Models\Card;
 use App\Models\CardEvent;
+use App\Services\CardAvailability;
 use App\Services\WalletQrToken;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
@@ -16,6 +17,25 @@ class WalletQrTest extends TestCase
 
     /** @var array<string, string|false> */
     private array $originalEnvironment = [];
+
+    public function test_wallet_identity_routes_and_pass_issuance_reject_archived_cards(): void
+    {
+        $card = Card::factory()->published()->create();
+        $headers = ['X-Wallet-QR' => app(WalletQrToken::class)->encode($card->id, $card->slug)];
+        app(CardAvailability::class)->archive($card->user, $card->id);
+
+        $this->getJson(self::PATH, $headers)->assertNotFound()->assertExactJson(['message' => 'Card unavailable.']);
+        $this->getJson(self::PATH.'/'.$card->slug, $headers)->assertNotFound();
+        config(['wallet.apple.enabled' => true]);
+        $this->actingAs($card->user, 'web')->withSession(['auth_version' => 0])
+            ->withHeader('Origin', 'https://staging.nought.one')
+            ->postJson('/api/v1/cards/'.$card->id.'/wallet/apple')->assertNotFound()
+            ->assertJsonPath('message', 'Card unavailable.');
+
+        app(CardAvailability::class)->restore($card->user, $card->id);
+        $this->getJson(self::PATH, $headers)->assertOk();
+        $this->getJson(self::PATH.'/'.$card->slug, $headers)->assertOk();
+    }
 
     protected function setUp(): void
     {
