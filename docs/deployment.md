@@ -25,7 +25,8 @@ hostname redirects permanently to `https://nought.one`, preserving path and quer
 Resend recovery/verification emails and private R2 storage were verified in both
 environments. Production persistence, background jobs, worker recycling and
 scheduler session continuity are recorded in [production verification](production-verification.md).
-Backups/PITR, restore rehearsal and external monitoring remain explicitly deferred.
+Managed backups/PITR, production restore rehearsal and external monitoring remain
+deferred. See the staging logical-restore rehearsal below.
 
 ## Images and runtime boundaries
 
@@ -716,6 +717,58 @@ by an unavailable entitlement request. No Checkout or upgrade action is
 introduced.
 
 ### Integration verification and commercial handoff
+
+#### Staging database recovery gate
+
+Before merging a migration-bearing change into `develop`, verify the current
+Railway source branches, Wait for CI, pre-deploy command and environment
+identity. The successful staging API and Web deployments inspected on
+6 December 2026 were from `develop`; production API, Web, worker and scheduler
+were from `main`. The staging Web service is named **Web Production**.
+Railway runs the API migration in pre-deploy, before starting the new API;
+Web deploys separately. The manual GitHub image deployment is not invoked
+by the merge. Verify that each API targets its own PostgreSQL service and
+bucket, with no cross-environment overrides. Compare secret-bearing
+configuration privately and record only the result.
+
+Use a PostgreSQL client matching the staging server major version. After
+positively identifying staging, run `pg_dump --format=custom --no-owner
+--no-acl` with read-only session defaults and credentials supplied privately.
+Stream the archive to a mode-0600 file in a private directory outside Git;
+record the tool exit code, UTC time, format, byte count and SHA-256. Never
+print, commit or upload the dump. Before an authorised merge that can trigger
+deployment, take a fresh staging-only backup and agree on protected storage
+and a deletion deadline. Take it as close to the merge as practical, allowing
+time to verify the checksum and restore. Account for subsequent writes before
+deploying; a logical restore does not recover writes after its snapshot.
+
+Restore with `pg_restore --exit-on-error --single-transaction --no-owner
+--no-acl` into a disposable, matching-major PostgreSQL container with no
+published port and an internal Docker network. Verify the recorded SHA-256
+before restoring. Compare migration history,
+schema, key constraints and aggregate counts. Source queries outside the
+dump snapshot can differ if writes occur. Database backups include asset
+references, not the R2 objects. Use only local application credentials,
+an array mailer and no route to external services.
+
+On 6 December 2026 a staging PostgreSQL 18.6 archive restored successfully
+into local PostgreSQL 18.6. The three entitlement migrations preserved the
+existing user, card, link, asset and event rows and created no entitlements,
+retention selections or archives. Both API revisions started. The candidate
+allowed a disposable Free account to create beyond its configured limit
+with enforcement off. The previous API passed authenticated session, card
+listing, creation and editing, publication and unpublication, and link and
+asset-reference listing checks against the upgraded schema. The rehearsal
+backup and disposable database were deleted. Staging PITR remains disabled;
+external asset restoration and PITR were not tested. No hosted database
+migration was executed as part of the entitlement rehearsal.
+
+Default recovery while enforcement is off is to restore the previous
+application build and retain the additive schema. Do not drop entitlement
+tables or archive columns as a routine rollback. For production, separately
+verify a backup and isolated restoration, agree on recovery objectives and
+asset recovery, and rehearse with representative data volume. The staging
+logical-restore rehearsal does not establish production readiness.
 
 Use the local and container workflows in [CI](ci.md) and the
 [isolated production-image procedure](#isolated-production-image-tests).
