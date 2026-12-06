@@ -25,7 +25,8 @@ hostname redirects permanently to `https://nought.one`, preserving path and quer
 Resend recovery/verification emails and private R2 storage were verified in both
 environments. Production persistence, background jobs, worker recycling and
 scheduler session continuity are recorded in [production verification](production-verification.md).
-Backups/PITR, restore rehearsal and external monitoring remain explicitly deferred.
+Managed backups/PITR, production restore rehearsal and external monitoring remain
+deferred. See the staging logical-restore rehearsal below.
 
 ## Images and runtime boundaries
 
@@ -535,3 +536,295 @@ must obtain the English web SVG from the
 Use the original artwork unchanged at `apps/web/public/wallet/add-to-apple-wallet.svg`
 in the web build. Until supplied, the dashboard uses a plain text button for
 eligible cards rather than recreating the badge.
+
+## Subscription entitlement foundation
+
+The Free and Pro catalogue lives in `apps/api/config/entitlements.php`.
+Free allows two total cards for creation and two non-archived cards; Pro
+allows ten of each. All owned cards, including drafts and archives, count
+toward creation. The planned UK prices (£4.99 per month and £39.99 per year)
+are future billing configuration, not different access plans. The API
+reports configured limits separately from effective restrictions and uses
+the same rule as the write path for `can_create`. A missing capability flag
+means unavailable.
+Existing Free capabilities remain available; the planned Pro capabilities
+are not implemented or advertised by the foundation.
+
+Leave `ENTITLEMENT_ENFORCEMENT_ENABLED` unset or `false` when integrating
+the foundation. There are no Checkout routes, entitlement grant endpoints
+or Stripe dependencies. The additive migrations do not backfill paid
+coverage, start notice periods or archive cards.
+
+An optional, UUID-keyed `account_entitlements` row holds trusted local
+coverage, renewal grace, holds and a separate transition window. No row
+means Free. Paid coverage starts inclusively and expires exclusively in
+UTC. A failed first payment cannot grant grace; an eligible failed renewal
+ends at the original paid boundary plus seven days (168 hours), never
+seven days from a retry. Suspension and revocation override paid access.
+Cancellation should stop future renewal without shortening the paid
+window; this release does not write Stripe cancellation state.
+
+Future trusted billing writers must acquire the user row lock first,
+verify paid coverage and the renewal that failed, and preserve the original
+start when confirmed coverage is contiguous. A late confirmation of
+uninterrupted paid coverage is not a lapse; a new paid interval after an
+actual gap has a new start. Future reconciliation must settle that distinction
+before applying a downgrade and before overwriting the prior coverage record.
+
+### Card archive foundation
+
+A card's nullable `archived_at` is separate from publication intent. No
+migration changes existing cards' publication or archives them. Archive and
+restore operations keep slugs, links, assets and analytics. Archived cards
+still count towards the total creation limit. Explicit restoration uses
+the non-archived allowance; a swap moves one card in each direction
+without changing the total or publishing either card.
+
+Retention selections have two ordered slots. PostgreSQL checks that each
+selected card belongs to the owner; deleting the card removes its slot.
+Already archived or missing choices are skipped. Reconciliation and the
+read-only availability service both fill remaining slots with published
+cards first, then by creation time and UUID ascending. A transition
+preserves non-archived cards until its expiry without increasing the
+creation limit. No transition is activated by this change.
+
+Card creation, card updates/deletion, selection changes, restoration,
+swaps and reconciliation acquire the owner row lock before resolving
+entitlement and mutating state. Reconciliation preserves publication
+intent and existing archive timestamps. The command
+`php artisan cards:reconcile-archives` is not scheduled and is a no-op
+when enforcement is off. It has not been run against deployed data.
+
+Public routes reject persisted archives even when enforcement is off and
+apply the effective retention set at expiry without writing archive or
+selection state. A future billing writer needs authoritative period bounds,
+payment or renewal-failure evidence, and coverage history sufficient to
+tell a late contiguous renewal from a genuine lapse. Resolve that
+distinction under the owner lock before replacing prior coverage or
+materializing a billing downgrade; the current local resolver cannot
+infer unconfirmed paid periods.
+
+Apply the additive schema before starting the new API image. The old image
+does not depend on the new tables or nullable column. PostgreSQL can
+lock writes while adding the card constraints and indexes; check table
+size and rehearse migration timing before scheduling a live deployment.
+If application recovery is needed while enforcement is off, prefer
+restoring the previous tested image and leaving the additive schema in
+place. Disable writes and review
+state and exposure before any image rollback after activation: an older
+image does not honor archives or entitlements. Dropping the new schema
+loses paid coverage, grace and notice history, retention choices and
+archive decisions. It is not the default production recovery strategy.
+For disposable schema rollback, remove retention selections before the
+referenced archive schema; existing card content and related rows are separate.
+
+### Authentication technical debt
+
+A Slice 2 test attempted to issue a Sanctum personal access token for a
+UUID user. PostgreSQL rejected the insert because
+`personal_access_tokens.tokenable_id` is a bigint. The concurrency
+harness instead attaches the fixture user to the web guard in each
+isolated request process. This verifies overlapping card transactions,
+not bearer-token authentication. Investigate token issuance and a
+UUID-compatible migration separately; the current session authentication
+and token schema are unchanged.
+
+### Public card availability and caching
+
+Laravel checks publication, persistent archive state and, when enabled,
+the effective retained set on each public authorization. Paid coverage,
+grace and notice use their existing exclusive UTC end boundaries. No
+scheduler run is required. The read uses one PostgreSQL statement for
+identity, publication, archive state, coverage and the ordered retention
+candidates; ordinary profile authorization does not lock the owner.
+Events take shared owner and card locks in that order and check availability
+and current visible-link eligibility before inserting. The event payload
+still identifies only the event type, not an individual link.
+
+| Entry point | Availability and cache contract |
+| --- | --- |
+| Laravel `GET/HEAD /api/v1/public/cards/{slug}` | Authorize current identity and availability before serializing; generic no-store 404 when unavailable. |
+| Laravel `GET/HEAD /api/v1/public/cards/{slug}/assets/{asset}` | Check availability and the card-scoped asset ID before opening storage; private, no-store streaming or 404. |
+| Laravel `POST /api/v1/public/cards/{slug}/events` | Existing origin, payload and throttle checks; availability before insert; valid submissions to unavailable cards return 404 with no event. |
+| Laravel `GET /api/v1/public/wallet/qr/{slug?}`, Next `/w/{token}` and `/c/{slug}?w=…` | Resolve an authenticated, identity-bound token and revalidate the UUID and slug at the destination. No-store redirect or card response; unavailable returns 404. |
+| Laravel `POST /api/v1/cards/{card}/wallet/apple` | Existing owner, session, CSRF and provider checks plus availability before building a pass. No-store; unavailable returns 404. |
+| Next `GET/HEAD /c/{slug}` and metadata | The proxy checks upstream before streaming and rewrites known 404s to the branded unavailable route. The dynamic render and metadata use a no-store fetch, deduplicated only within that render. Missing cards expose no profile metadata. Upstream failures show recovery UI rather than a false 404. |
+| Next `/c/{slug}/qr.png`, `/contact.vcf`, `/opengraph-image` under the card path | Each handler fetches current public state before generating output; no-store 404 for unavailability, 503 for upstream failure. |
+
+The ordinary Laravel read is authorized at its SQL snapshot, using a UTC
+evaluation time captured for that check. A request authorized just before
+a concurrent archive commits can already be loading related data or
+streaming. Next's HEAD check and render fetch are separate: if the card
+changes during that request, the render still rechecks before exposing
+profile data, but a streamed status already sent cannot be changed.
+Subsequent requests observe the committed state. No database locks are held
+across object storage, rendering or downloads.
+
+R2 objects are private. Public and owner asset responses stream through
+Laravel; the application does not issue signed asset URLs or redirect to
+R2, so there is no signed-URL validity window to configure. Content already
+delivered, an open page, downloaded QR/vCard/assets and installed passes
+cannot be recalled. A QR or installed pass can still exist; its live
+destination is reauthorized on the next visit.
+
+Keep both positive and negative responses out of shared caches. Verify
+on staging that Cloudflare and Railway do not override no-store for public
+profiles, RSC navigation, assets, images, downloads or Wallet redirects,
+and that a fresh request flips from 200 to 404 and back after restoration.
+Local verification does not establish live CDN behavior. Owner CRUD,
+analytics and authenticated editor previews retain their existing authorization.
+
+### Authenticated entitlement API and dashboard
+
+`GET /api/v1/me/entitlements` uses the current Sanctum session. It does
+not accept an account selector. Responses use `Cache-Control: private,
+no-store`; the endpoint performs no entitlement or archive writes.
+
+| Field in `data` | Type and meaning |
+| --- | --- |
+| `plan` | `free` or `pro`: the effective plan at one UTC evaluation time. |
+| `enforcement_enabled` | Boolean: whether commercial restrictions are enabled. |
+| `cards.total` | Nonnegative integer: all owned cards, including archived cards and drafts. |
+| `cards.non_archived`, `cards.archived` | Nonnegative integers: effective counts that sum to `total`. Non-archived does not imply published. |
+| `cards.creation_limit`, `cards.non_archived_limit` | Integers: configured plan allowances, not a cap on the reported counts. |
+| `cards.can_create` | Boolean: the current result of the same total-count rule used for creates. Always true when enforcement is off. |
+| `transition.status` | `none`, `scheduled`, `active`, or `expired`. A notice period does not grant Pro or increase the creation allowance. |
+| `transition.expires_at` | UTC ISO 8601 timestamp, or `null` when no transition is recorded. |
+| `features` | Object keyed by implemented capability, with boolean flags. Planned premiums are omitted, even for Pro. |
+
+Coverage, counts and retained candidates are fetched in one PostgreSQL
+statement, without row locks. The private card resource includes
+`archived_at` (persisted UTC timestamp or null) and `effective_archived`
+(boolean). An excess card can be effectively archived before that
+timestamp exists. The private list uses one shared owner projection per
+page, not one query per card. Public card JSON exposes neither field.
+
+The dashboard uses the API's capacity result and does not infer status
+from plan limits. With enforcement off, it keeps the existing card count
+and create action, hides plan and quota messaging, and still labels
+persisted archives. Archived cards keep authenticated editing and preview,
+but do not show live link or Wallet actions. Navigation back from an edit
+or deletion, pagination and the existing dashboard session refresh on
+focus obtain fresh state; an idle tab is not continuously polled.
+Separate reads may observe different committed states if a mutation lands
+between them. Creation always rechecks capacity on the server.
+
+A create rejected with HTTP 409 and `code: "card_quota_exceeded"` keeps the
+draft input, announces the quota error, and refreshes eligibility without
+resubmitting the write. If the refresh fails, a known rejected draft stays
+blocked until a successful check; existing card management is not blocked
+by an unavailable entitlement request. No Checkout or upgrade action is
+introduced.
+
+### Integration verification and commercial handoff
+
+#### Staging database recovery gate
+
+Before merging a migration-bearing change into `develop`, verify the current
+Railway source branches, Wait for CI, pre-deploy command and environment
+identity. The successful staging API and Web deployments inspected on
+6 December 2026 were from `develop`; production API, Web, worker and scheduler
+were from `main`. The staging Web service is named **Web Production**.
+Railway runs the API migration in pre-deploy, before starting the new API;
+Web deploys separately. The manual GitHub image deployment is not invoked
+by the merge. Verify that each API targets its own PostgreSQL service and
+bucket, with no cross-environment overrides. Compare secret-bearing
+configuration privately and record only the result.
+
+Use a PostgreSQL client matching the staging server major version. After
+positively identifying staging, run `pg_dump --format=custom --no-owner
+--no-acl` with read-only session defaults and credentials supplied privately.
+Stream the archive to a mode-0600 file in a private directory outside Git;
+record the tool exit code, UTC time, format, byte count and SHA-256. Never
+print, commit or upload the dump. Before an authorised merge that can trigger
+deployment, take a fresh staging-only backup and agree on protected storage
+and a deletion deadline. Take it as close to the merge as practical, allowing
+time to verify the checksum and restore. Account for subsequent writes before
+deploying; a logical restore does not recover writes after its snapshot.
+
+Restore with `pg_restore --exit-on-error --single-transaction --no-owner
+--no-acl` into a disposable, matching-major PostgreSQL container with no
+published port and an internal Docker network. Verify the recorded SHA-256
+before restoring. Compare migration history,
+schema, key constraints and aggregate counts. Source queries outside the
+dump snapshot can differ if writes occur. Database backups include asset
+references, not the R2 objects. Use only local application credentials,
+an array mailer and no route to external services.
+
+On 6 December 2026 a staging PostgreSQL 18.6 archive restored successfully
+into local PostgreSQL 18.6. The three entitlement migrations preserved the
+existing user, card, link, asset and event rows and created no entitlements,
+retention selections or archives. Both API revisions started. The candidate
+allowed a disposable Free account to create beyond its configured limit
+with enforcement off. The previous API passed authenticated session, card
+listing, creation and editing, publication and unpublication, and link and
+asset-reference listing checks against the upgraded schema. The rehearsal
+backup and disposable database were deleted. Staging PITR remains disabled;
+external asset restoration and PITR were not tested. No hosted database
+migration was executed as part of the entitlement rehearsal.
+
+Default recovery while enforcement is off is to restore the previous
+application build and retain the additive schema. Do not drop entitlement
+tables or archive columns as a routine rollback. For production, separately
+verify a backup and isolated restoration, agree on recovery objectives and
+asset recovery, and rehearse with representative data volume. The staging
+logical-restore rehearsal does not establish production readiness.
+
+Use the local and container workflows in [CI](ci.md) and the
+[isolated production-image procedure](#isolated-production-image-tests).
+Run fresh migrations and the complete PHPUnit suite on disposable
+PostgreSQL. The entitlement migration upgrade test rebuilds the pre-feature
+schema inside a test transaction, adds an over-limit fixture with a
+published card, links, asset references, appearance and analytics, then
+verifies that the additive migrations preserve those rows and leave creation
+available with enforcement off. Run
+`vendor/bin/phpunit tests/Feature/Cards/CardQuotaConcurrencyTest.php` to
+verify the owner-lock and public-read cases with independent connections.
+
+Build the production frontend and run the full desktop/mobile suite with
+`ENTITLEMENT_ENFORCEMENT_ENABLED=false npm run test:e2e` in the isolated
+host harness. Separately run
+`ENTITLEMENT_ENFORCEMENT_ENABLED=true npm run test:e2e -- tests/entitlements.spec.ts`
+against the isolated host API. The external container harness runs the
+default-off suite; its Wallet-QR token cases run in the host harness with
+ephemeral keys. Neither browser run should point to deployed services.
+
+Slice 6 candidate verification: 16 fresh migrations; 397 PHPUnit tests
+and 2,492 assertions on both host and container, including 16 concurrency
+cases. One complete default-off host browser run passed 132 of 138 cases
+(six enforcement-only skips). The isolated enforcement-on run passed 10
+of 12 (two default-off skips). The complete container browser run passed
+128 of 138 (the same six plus four host-key Wallet cases). No failures,
+retries or flaky cases were recorded. Image builds, non-root runtime
+checks, HTTP smoke, graceful shutdown and all four release-script tests
+also passed. These are local results, not deployed verification.
+
+| Follow-on work | Extension point and constraint |
+| --- | --- |
+| Archive management | Reuse `CardAvailability` for authorized selection, explicit restore and atomic swap. The current operations are internal; add owner-scoped API/UI only in the approved follow-on. |
+| Premium appearance | Start with `CardAppearance`, the authenticated editor and the public resource/renderers. Check the catalogue server-side, separate saved settings from public fallbacks, and only expose a flag once its feature is implemented. Cover branding removal, new templates and custom colours separately. |
+| Premium QR | Extend the current PNG generator and authorized asset path for validated colours and logo composition; retain the existing Free PNG and recheck scan readability. |
+| Premium analytics | Extend event collection and aggregation with an approved 90-day retention policy and stable link attribution. Pruned events and unlabelled historical clicks cannot be recovered. |
+| Stripe and Portal | Use hosted Checkout and Customer Portal and keep environment-specific price mappings out of the catalogue. Verified, idempotent webhooks and reconciliation must write authoritative paid coverage and handle late, repeated and out-of-order deliveries. Production can reuse its scheduler; staging needs a manual path unless separately approved. |
+
+Future billing mutations lock the owner row **before** reading coverage,
+selection or cards and keep local changes in the same transaction. Do not
+hold that lock across Stripe or storage requests. A trusted writer must
+compare prior and verified incoming period history under the lock before
+materializing a downgrade: a late contiguous renewal must not freeze an
+incorrect archive decision. Once a lapse is established, apply the
+retention decision before another mutation can change its ordering. Paid
+reactivation does not automatically restore archived cards.
+
+Integrating the disabled foundation is separate from activating it.
+Staging deployment and live CDN/cache verification still require separate
+approval and evidence. Before commercial activation, obtain an approved
+aggregate inventory (affected account count is currently unknown), deliver
+customer notices and a retention-selection workflow, and explicitly
+start each affected account's 30-day transition. Confirm the reconciliation
+and support procedures before its deadline. Complete Stripe merchant
+verification, UK VAT/tax review and the terms, cancellation and refund
+disclosures before live payments. Decide on database backups/PITR, an
+isolated restore rehearsal and external uptime monitoring; these remain
+deferred, not provisioned by the foundation. The existing Sanctum token
+schema issue is separate from the verified browser-session flow.

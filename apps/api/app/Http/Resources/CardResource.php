@@ -15,6 +15,8 @@ class CardResource extends PublicCardResource
             'links' => CardLinkResource::collection($this->whenLoaded('links')),
             'theme_settings' => $this->theme_settings,
             'is_published' => $this->is_published,
+            'archived_at' => $this->archived_at?->toISOString(),
+            'effective_archived' => $this->effective_archived,
             'created_at' => $this->created_at?->toISOString(),
             'updated_at' => $this->updated_at?->toISOString(),
         ];

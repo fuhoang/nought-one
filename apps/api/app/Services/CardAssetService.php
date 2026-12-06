@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\AssetFileCleanup;
 use App\Models\Card;
 use App\Models\CardAsset;
+use App\Models\User;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -14,7 +15,7 @@ use Throwable;
 
 class CardAssetService
 {
-    public function __construct(private AssetFileCleaner $cleaner, private AssetImage $images) {}
+    public function __construct(private AssetFileCleaner $cleaner, private AssetImage $images, private CardAvailability $availability) {}
 
     public function store(Card $card, string $type, UploadedFile $file): CardAsset
     {
@@ -84,8 +85,8 @@ class CardAssetService
 
     public function deleteCard(Card $card): void
     {
-        $ids = $card->getConnection()->transaction(function () use ($card): array {
-            $locked = Card::query()->whereKey($card->id)->lockForUpdate()->firstOrFail();
+        $ids = $this->availability->mutate($card->user()->firstOrFail(), function (User $owner) use ($card): array {
+            $locked = $owner->cards()->lockForUpdate()->findOrFail($card->id);
             $ids = [];
             foreach ($locked->assets()->get() as $asset) {
                 $ids[] = $this->retire($asset)->id;

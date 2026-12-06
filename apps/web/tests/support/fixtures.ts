@@ -11,6 +11,54 @@ export function png(color: 'light' | 'dark', size = 128): Buffer {
   return execFileSync(executable, [...args, '-r', `$im=imagecreatetruecolor(${size},${size}); $c=imagecolorallocate($im,${color === 'light' ? '225,225,220' : '45,45,45'}); imagefill($im,0,0,$c); imagepng($im);`]);
 }
 
+export function setFixtureArchive(card: CardFixture, archive: boolean): void {
+  runCardFixture(card, String.raw`
+    $availability = $app->make(App\Services\CardAvailability::class);
+    if ($argv[3] === 'archive') {
+        $availability->archive($card->user, $card->id);
+    } else {
+        $availability->restore($card->user, $card->id);
+    }
+  `, archive ? 'archive' : 'restore');
+}
+
+export function setFixtureCoverage(card: CardFixture, coverage: 'pro' | 'expired'): void {
+  runCardFixture(card, String.raw`
+    $connection->transaction(function () use ($card, $argv) {
+        $owner = $card->user()->lockForUpdate()->firstOrFail();
+        $now = Carbon\CarbonImmutable::now('UTC');
+        $entitlement = $owner->accountEntitlement()->first() ?? new App\Models\AccountEntitlement();
+        $owner->accountEntitlement()->save($entitlement->forceFill([
+            'coverage_starts_at' => $now->subWeek(),
+            'paid_through_at' => $argv[3] === 'pro' ? $now->addWeek() : $now->subSecond(),
+        ]));
+    });
+  `, coverage);
+}
+
+function runCardFixture(card: CardFixture, operation: string, value: string): void {
+  const script = String.raw`
+    require 'vendor/autoload.php';
+    $app = require 'bootstrap/app.php';
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $connection = $app['db']->connection();
+    if (! $app->environment('testing') || $connection->getDriverName() !== 'pgsql'
+        || $connection->getDatabaseName() !== 'nought_one_e2e') {
+        throw new RuntimeException('Card fixtures require the isolated browser database.');
+    }
+    $card = App\Models\Card::query()->whereKey($argv[1])->where('slug', $argv[2])->firstOrFail();
+  ` + operation;
+  const args = ['-r', script, '--', card.id, card.slug, value];
+  if (process.env.E2E_PHP_CONTAINER) {
+    execFileSync('docker', ['exec', '-w', '/app', process.env.E2E_PHP_CONTAINER, 'php', ...args]);
+  } else {
+    execFileSync('php', args, {
+      cwd: '../api',
+      env: { ...process.env, APP_ENV: 'testing', DB_CONNECTION: 'pgsql', DB_DATABASE: 'nought_one_e2e', DB_URL: '' },
+    });
+  }
+}
+
 export const test = base.extend<{ session: Session }>({
   session: async ({}, provide) => {
     const api = await request.newContext({ baseURL: 'http://localhost:8011', extraHTTPHeaders: { Accept: 'application/json', Origin: 'http://localhost:3011' } });

@@ -4,6 +4,8 @@ import { parsePublicCard } from './lib/public-card';
 import { resolveWalletQr, validPublicSlug, walletHeaders, walletSnapshotHeader } from './lib/wallet-qr';
 import { siteOrigin } from './lib/site-config';
 
+const publicPageHeaders = { 'Cache-Control': 'private, no-store' };
+
 function walletNotFound(request: NextRequest) {
   return NextResponse.rewrite(new URL('/c/status/unavailable', request.url), { headers: walletHeaders });
 }
@@ -60,16 +62,16 @@ export async function proxy(request: NextRequest) {
   try {
     const slug = decodeURIComponent(segment);
     const response = await requestPublicCard(slug, 'HEAD');
-    if (response && response.status !== 404) return NextResponse.next();
+    if (response && response.status !== 404) return NextResponse.next({ headers: publicPageHeaders });
   } catch {
     // Let Next.js handle malformed paths and the card page handle API outages.
-    return NextResponse.next();
+    return NextResponse.next({ headers: publicPageHeaders });
   }
 
   // Cache Components can send a 200 shell before a dynamic page calls notFound().
   // Rewrite to a static route where the not-found result is known before streaming.
   return NextResponse.rewrite(new URL('/c/status/unavailable', request.url), {
-    headers: { 'Cache-Control': 'private, no-store' },
+    headers: publicPageHeaders,
   });
 }
 

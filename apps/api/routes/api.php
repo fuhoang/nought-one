@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\V1\AccountEntitlementController;
 use App\Http\Controllers\Api\V1\AppleWalletController;
 use App\Http\Controllers\Api\V1\CardAnalyticsController;
 use App\Http\Controllers\Api\V1\CardAssetController;
@@ -28,6 +29,9 @@ Route::get('/v1/health', function () {
 });
 
 Route::prefix('v1')->group(function () {
+    Route::get('/me/entitlements', AccountEntitlementController::class)
+        ->middleware(['auth:sanctum', EnsureCurrentSession::class]);
+
     Route::middleware(['auth:sanctum', EnsureCurrentSession::class])->get('/me', function (Request $request) {
         return response()->json([
             'user' => $request->user()->only(
