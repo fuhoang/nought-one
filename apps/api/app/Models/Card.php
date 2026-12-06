@@ -34,6 +34,7 @@ class Card extends Model
         return [
             'theme_settings' => 'array',
             'is_published' => 'boolean',
+            'archived_at' => 'immutable_datetime',
         ];
     }
 

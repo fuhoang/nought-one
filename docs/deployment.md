@@ -558,3 +558,52 @@ start when confirmed coverage is contiguous. A late confirmation of
 uninterrupted paid coverage is not a lapse; a new paid interval after an
 actual gap has a new start. Future reconciliation must settle that distinction
 before applying a downgrade and before overwriting the prior coverage record.
+
+### Card archive foundation
+
+A card's nullable `archived_at` is separate from publication intent. No
+migration changes existing cards' publication or archives them. Archive and
+restore operations keep slugs, links, assets and analytics. Archived cards
+still count towards the total creation limit. Explicit restoration uses
+the non-archived allowance; a swap moves one card in each direction
+without changing the total or publishing either card.
+
+Retention selections have two ordered slots. PostgreSQL checks that each
+selected card belongs to the owner; deleting the card removes its slot.
+Already archived or missing choices are skipped. Reconciliation and the
+read-only availability service both fill remaining slots with published
+cards first, then by creation time and UUID ascending. A transition
+preserves non-archived cards until its expiry without increasing the
+creation limit. No transition is activated by this change.
+
+Card creation, card updates/deletion, selection changes, restoration,
+swaps and reconciliation acquire the owner row lock before resolving
+entitlement and mutating state. Reconciliation preserves publication
+intent and existing archive timestamps. The command
+`php artisan cards:reconcile-archives` is not scheduled and is a no-op
+when enforcement is off. It has not been run against deployed data.
+
+Public routes do not consume the availability service until Slice 4.
+That integration must reject persisted archives even when enforcement is
+off, and apply the effective retention set at expiry without writing on
+public reads. A future billing writer needs authoritative period bounds,
+payment or renewal-failure evidence, and coverage history sufficient to
+tell a late contiguous renewal from a genuine lapse. Resolve that
+distinction under the owner lock before replacing prior coverage or
+materializing a billing downgrade; the current local resolver cannot
+infer unconfirmed paid periods.
+
+Roll back the selection migration before removing the archive schema.
+Those rollbacks remove selections and archive markers, not cards or
+related content, and would discard prior archive decisions.
+
+### Authentication technical debt
+
+A Slice 2 test attempted to issue a Sanctum personal access token for a
+UUID user. PostgreSQL rejected the insert because
+`personal_access_tokens.tokenable_id` is a bigint. The concurrency
+harness instead attaches the fixture user to the web guard in each
+isolated request process. This verifies overlapping card transactions,
+not bearer-token authentication. Investigate token issuance and a
+UUID-compatible migration separately; the current session authentication
+and token schema are unchanged.

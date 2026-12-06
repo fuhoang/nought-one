@@ -1,0 +1,321 @@
+<?php
+
+namespace Tests\Feature\Cards;
+
+use App\Models\AccountEntitlement;
+use App\Models\Card;
+use App\Models\User;
+use App\Services\CardAvailability;
+use Carbon\CarbonImmutable;
+use Illuminate\Foundation\Testing\DatabaseMigrations;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Symfony\Component\Process\Process;
+use Tests\TestCase;
+
+class CardQuotaConcurrencyTest extends TestCase
+{
+    // Fixtures must be committed before the separate HTTP kernels start.
+    use DatabaseMigrations;
+
+    /** @var list<Process> */
+    private array $workers = [];
+
+    protected function tearDown(): void
+    {
+        if (DB::transactionLevel() > 0) {
+            DB::rollBack();
+        }
+
+        foreach ($this->workers as $worker) {
+            $worker->stop(0);
+        }
+
+        parent::tearDown();
+    }
+
+    #[DataProvider('quotaBoundaries')]
+    public function test_overlapping_requests_cannot_exceed_the_quota(bool $pro, int $limit): void
+    {
+        $user = User::factory()->create();
+        Card::factory()->for($user)->count($limit - 1)->create();
+        if ($pro) {
+            $this->grantCoverage($user);
+        }
+
+        $this->lockOwner($user);
+        $first = $this->startRequest($user, 'race-first');
+        $second = $this->startRequest($user, 'race-second');
+        $this->waitForOwnerLock($first);
+        $this->waitForOwnerLock($second);
+        DB::commit();
+
+        $results = [$this->finishRequest($first), $this->finishRequest($second)];
+        usort($results, static fn (array $left, array $right): int => $left['status'] <=> $right['status']);
+
+        $this->assertSame([201, 409], array_column($results, 'status'));
+        $this->assertSame('card_quota_exceeded', $results[1]['body']['code']);
+        $this->assertSame($limit, $user->cards()->count());
+    }
+
+    public static function quotaBoundaries(): array
+    {
+        return ['free' => [false, 2], 'pro' => [true, 10]];
+    }
+
+    public function test_locking_one_owner_does_not_block_another_owner(): void
+    {
+        $owner = User::factory()->create();
+        $other = User::factory()->create();
+
+        $this->lockOwner($owner);
+        $blocked = $this->startRequest($owner, 'locked-owner-card');
+        $this->waitForOwnerLock($blocked);
+        $independent = $this->startRequest($other, 'independent-owner-card');
+        $this->assertSame(201, $this->finishRequest($independent)['status']);
+        $this->assertTrue($blocked[0]->isRunning());
+
+        DB::commit();
+        $this->assertSame(201, $this->finishRequest($blocked)['status']);
+    }
+
+    public function test_creation_reads_current_entitlement_after_the_lock_is_acquired(): void
+    {
+        $owner = User::factory()->create();
+        $coverage = $this->grantCoverage($owner);
+        Card::factory()->for($owner)->count(2)->create();
+
+        $this->lockOwner($owner);
+        $request = $this->startRequest($owner, 'revoked-while-waiting');
+        $this->waitForOwnerLock($request);
+        $coverage->revoked_at = CarbonImmutable::now('UTC');
+        $coverage->save();
+        DB::commit();
+
+        $result = $this->finishRequest($request);
+        $this->assertSame(409, $result['status']);
+        $this->assertSame('card_quota_exceeded', $result['body']['code']);
+        $this->assertSame(2, $owner->cards()->count());
+    }
+
+    public function test_conflicting_slug_rolls_back_and_releases_capacity(): void
+    {
+        $owner = User::factory()->create();
+        $other = User::factory()->create();
+        Card::factory()->for($owner)->create();
+
+        $this->lockOwner($owner);
+        $request = $this->startRequest($owner, 'new-slug-conflict');
+        // Validation has already accepted the slug when the request reaches the owner lock.
+        $this->waitForOwnerLock($request);
+        Card::factory()->for($other)->create(['slug' => 'new-slug-conflict']);
+        DB::commit();
+
+        $result = $this->finishRequest($request);
+        $this->assertSame(422, $result['status']);
+        $this->assertSame(['The slug has already been taken.'], $result['body']['errors']['slug']);
+        $this->assertSame(1, $owner->cards()->count());
+        $this->assertSame(201, $this->finishRequest($this->startRequest($owner, 'available-after-rollback'))['status']);
+        $this->assertSame(2, $owner->cards()->count());
+    }
+
+    public function test_reconcilers_and_creation_share_the_owner_lock(): void
+    {
+        $owner = User::factory()->create();
+        Card::factory()->for($owner)->count(4)->published()->create();
+
+        $this->lockOwner($owner);
+        $first = $this->startRequest($owner, '', 'reconcile');
+        $second = $this->startRequest($owner, '', 'reconcile');
+        $creation = $this->startRequest($owner, 'concurrent-over-limit');
+        $this->waitForOwnerLock($first);
+        $this->waitForOwnerLock($second);
+        $this->waitForOwnerLock($creation);
+        DB::commit();
+
+        $results = [$this->finishRequest($first)['body']['archived'], $this->finishRequest($second)['body']['archived']];
+        sort($results);
+        $this->assertSame([0, 2], $results);
+        $this->assertSame(409, $this->finishRequest($creation)['status']);
+        $this->assertSame(4, $owner->cards()->count());
+        $this->assertSame(2, $owner->cards()->whereNull('archived_at')->count());
+    }
+
+    public function test_concurrent_restorations_cannot_overfill_the_active_allowance(): void
+    {
+        $owner = User::factory()->create();
+        Card::factory()->for($owner)->create();
+        $archives = Card::factory()->for($owner)->count(2)->create();
+        foreach ($archives as $archive) {
+            app(CardAvailability::class)->archive($owner, $archive->id);
+        }
+
+        $this->lockOwner($owner);
+        $first = $this->startRequest($owner, $archives[0]->id, 'restore');
+        $second = $this->startRequest($owner, $archives[1]->id, 'restore');
+        $this->waitForOwnerLock($first);
+        $this->waitForOwnerLock($second);
+        DB::commit();
+
+        $statuses = [$this->finishRequest($first)['status'], $this->finishRequest($second)['status']];
+        sort($statuses);
+        $this->assertSame([200, 409], $statuses);
+        $this->assertSame(2, $owner->cards()->whereNull('archived_at')->count());
+    }
+
+    public function test_concurrent_swaps_cannot_displace_the_same_active_card_twice(): void
+    {
+        $owner = User::factory()->create();
+        $active = Card::factory()->for($owner)->published()->create();
+        $archives = Card::factory()->for($owner)->count(2)->create();
+        foreach ($archives as $archive) {
+            app(CardAvailability::class)->archive($owner, $archive->id);
+        }
+
+        $this->lockOwner($owner);
+        $first = $this->startRequest($owner, $active->id, 'swap', $archives[0]->id);
+        $second = $this->startRequest($owner, $active->id, 'swap', $archives[1]->id);
+        $this->waitForOwnerLock($first);
+        $this->waitForOwnerLock($second);
+        DB::commit();
+
+        $statuses = [$this->finishRequest($first)['status'], $this->finishRequest($second)['status']];
+        sort($statuses);
+        $this->assertSame([200, 404], $statuses);
+        $this->assertSame(1, $owner->cards()->whereNull('archived_at')->count());
+        $this->assertNotNull($active->fresh()->archived_at);
+        $this->assertTrue($active->fresh()->is_published);
+    }
+
+    public function test_waiting_publication_change_preserves_the_pre_mutation_retention_order(): void
+    {
+        $owner = User::factory()->create();
+        $olderDraft = Card::factory()->for($owner)->create(['created_at' => now()->subDay()]);
+        $published = Card::factory()->for($owner)->published()->count(2)->create();
+
+        $this->lockOwner($owner);
+        $publication = $this->startRequest($owner, $olderDraft->id, 'publish');
+        $reconciliation = $this->startRequest($owner, '', 'reconcile');
+        $this->waitForOwnerLock($publication);
+        $this->waitForOwnerLock($reconciliation);
+        DB::commit();
+
+        $this->assertSame(200, $this->finishRequest($publication)['status']);
+        $this->assertSame(200, $this->finishRequest($reconciliation)['status']);
+        $this->assertTrue($olderDraft->fresh()->is_published);
+        $this->assertNotNull($olderDraft->fresh()->archived_at);
+        $this->assertEqualsCanonicalizing($published->pluck('id')->all(), $owner->cards()->whereNull('archived_at')->pluck('id')->all());
+    }
+
+    private function grantCoverage(User $user): AccountEntitlement
+    {
+        $at = CarbonImmutable::now('UTC');
+        $coverage = (new AccountEntitlement)->forceFill([
+            'coverage_starts_at' => $at->subDay(),
+            'paid_through_at' => $at->addDay(),
+        ]);
+        $user->accountEntitlement()->save($coverage);
+
+        return $coverage;
+    }
+
+    private function lockOwner(User $user): void
+    {
+        DB::beginTransaction();
+        User::query()->lockForUpdate()->findOrFail($user->id);
+    }
+
+    /** @return array{Process, string} */
+    private function startRequest(User $user, string $target, string $operation = 'create', string $otherCardId = ''): array
+    {
+        $workerName = 'quota-'.Str::random(20);
+        $worker = new Process([PHP_BINARY, '-r', <<<'PHP'
+            require 'vendor/autoload.php';
+            $app = require 'bootstrap/app.php';
+            $kernel = $app->make(Illuminate\Contracts\Http\Kernel::class);
+            $kernel->bootstrap();
+            $db = $app['db']->connection();
+            if (! $app->environment('testing') || $db->getDriverName() !== 'pgsql'
+                || $db->getDatabaseName() !== 'nought_one_test') {
+                throw new RuntimeException('Quota workers require the isolated PostgreSQL test database.');
+            }
+            $db->selectOne("select set_config('application_name', ?, false)", [$argv[1]]);
+            [, , $userId, $target, $operation, $otherCardId] = $argv;
+            if (in_array($operation, ['reconcile', 'restore', 'swap'], true)) {
+                $owner = App\Models\User::query()->findOrFail($userId);
+                $availability = $app->make(App\Services\CardAvailability::class);
+                try {
+                    $archived = match ($operation) {
+                        'reconcile' => $availability->reconcile($owner),
+                        'restore' => $availability->restore($owner, $target),
+                        'swap' => $availability->swap($owner, $target, $otherCardId),
+                    };
+                    echo json_encode(['status' => 200, 'body' => ['archived' => $archived]], JSON_THROW_ON_ERROR);
+                } catch (Illuminate\Database\Eloquent\ModelNotFoundException) {
+                    echo json_encode(['status' => 404], JSON_THROW_ON_ERROR);
+                } catch (Symfony\Component\HttpKernel\Exception\ConflictHttpException) {
+                    echo json_encode(['status' => 409], JSON_THROW_ON_ERROR);
+                }
+                exit;
+            }
+            $isCreation = $operation === 'create';
+            $request = Illuminate\Http\Request::create($isCreation ? '/api/v1/cards' : '/api/v1/cards/'.$target, $isCreation ? 'POST' : 'PATCH', [], [], [], [
+                'HTTP_ACCEPT' => 'application/json',
+                'CONTENT_TYPE' => 'application/json',
+            ], json_encode($isCreation ? ['slug' => $target, 'display_name' => 'Concurrent card'] : ['is_published' => true], JSON_THROW_ON_ERROR));
+            $app->instance('request', $request);
+            $app['auth']->guard('web')->setUser(App\Models\User::query()->findOrFail($userId));
+            $response = $kernel->handle($request);
+            $kernel->terminate($request, $response);
+            echo json_encode(['status' => $response->getStatusCode(), 'body' => json_decode($response->getContent(), true)], JSON_THROW_ON_ERROR);
+            PHP, '--', $workerName, $user->id, $target, $operation, $otherCardId], base_path(), [
+            'APP_ENV' => 'testing',
+            'DB_CONNECTION' => 'pgsql',
+            'DB_URL' => '',
+            'DB_DATABASE' => 'nought_one_test',
+            'ENTITLEMENT_ENFORCEMENT_ENABLED' => 'true',
+            'CACHE_STORE' => 'array',
+            'SESSION_DRIVER' => 'array',
+            'QUEUE_CONNECTION' => 'sync',
+            'MAIL_MAILER' => 'array',
+        ], timeout: 15);
+        $this->workers[] = $worker;
+        $worker->start();
+
+        return [$worker, $workerName];
+    }
+
+    /** @param array{Process, string} $request */
+    private function waitForOwnerLock(array $request): void
+    {
+        [$worker, $workerName] = $request;
+        $deadline = hrtime(true) + 5_000_000_000;
+        do {
+            DB::selectOne('select pg_stat_clear_snapshot()');
+            $waiting = DB::selectOne(
+                "select 1 from pg_stat_activity where application_name = ? and wait_event_type = 'Lock' and query ilike '%for update%'",
+                [$workerName],
+            );
+            if ($waiting !== null) {
+                $this->assertTrue($worker->isRunning());
+
+                return;
+            }
+            usleep(20_000);
+        } while ($worker->isRunning() && hrtime(true) < $deadline);
+
+        $this->fail('Request did not wait on the owner row lock: '.$worker->getErrorOutput().' '.$worker->getOutput());
+    }
+
+    /** @param array{Process, string} $request */
+    private function finishRequest(array $request): array
+    {
+        [$worker] = $request;
+
+        $worker->wait();
+        $this->assertTrue($worker->isSuccessful(), $worker->getErrorOutput());
+
+        return json_decode($worker->getOutput(), true, flags: JSON_THROW_ON_ERROR);
+    }
+}

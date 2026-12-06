@@ -7,7 +7,11 @@ use App\Http\Requests\StoreCardRequest;
 use App\Http\Requests\UpdateCardRequest;
 use App\Http\Resources\CardResource;
 use App\Models\Card;
+use App\Models\User;
 use App\Services\CardAssetService;
+use App\Services\CardAvailability;
+use App\Services\CardCapacity;
+use Closure;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -29,9 +33,9 @@ class CardController extends Controller
         );
     }
 
-    public function store(StoreCardRequest $request): JsonResponse
+    public function store(StoreCardRequest $request, CardCapacity $capacity): JsonResponse
     {
-        $card = $this->saveCard($request->user()->cards()->make(), $request->validated());
+        $card = $this->persistCard(fn (): Card => $capacity->create($request->user(), $request->validated()));
 
         return (new CardResource($card->load(['links', 'assets'])))->response()->setStatusCode(201);
     }
@@ -43,9 +47,16 @@ class CardController extends Controller
         return new CardResource($card->load(['links', 'assets']));
     }
 
-    public function update(UpdateCardRequest $request, Card $card): CardResource
+    public function update(UpdateCardRequest $request, Card $card, CardAvailability $availability): CardResource
     {
-        return new CardResource($this->saveCard($card, $request->validated())->load(['links', 'assets']));
+        $card = $this->persistCard(fn (): Card => $availability->mutate($request->user(), function (User $owner) use ($card, $request): Card {
+            $current = $owner->cards()->findOrFail($card->getKey());
+            $current->fill($request->validated())->save();
+
+            return $current;
+        }));
+
+        return new CardResource($card->load(['links', 'assets']));
     }
 
     public function destroy(Card $card, CardAssetService $assets): Response
@@ -57,11 +68,11 @@ class CardController extends Controller
         return response()->noContent();
     }
 
-    /** @param array<string, mixed> $attributes */
-    private function saveCard(Card $card, array $attributes): Card
+    /** @param Closure(): Card $write */
+    private function persistCard(Closure $write): Card
     {
         try {
-            $card->getConnection()->transaction(fn (): bool => $card->fill($attributes)->save());
+            $card = $write();
         } catch (UniqueConstraintViolationException $exception) {
             if (! str_contains($exception->getMessage(), 'cards_slug_unique')) {
                 throw $exception;
