@@ -144,27 +144,42 @@ final class CardAvailability
         });
     }
 
-    public function archive(User $owner, string $cardId): void
+    public function archive(User $owner, string $cardId): Card
     {
-        $this->mutate($owner, function (User $locked, ?AccountEntitlement $coverage, CarbonImmutable $at) use ($cardId): void {
+        return $this->mutate($owner, function (User $locked, ?AccountEntitlement $coverage, CarbonImmutable $at) use ($cardId): Card {
             $card = $locked->cards()->findOrFail($cardId);
             if ($card->archived_at === null) {
                 $this->writeArchiveState($card, $at);
             }
+
+            return $this->archiveResponseCard($card);
         });
     }
 
-    public function restore(User $owner, string $cardId): void
+    public function restore(User $owner, string $cardId): Card
     {
-        $this->mutate($owner, function (User $locked, ?AccountEntitlement $coverage, CarbonImmutable $at) use ($cardId): void {
-            $card = $locked->cards()->whereNotNull('archived_at')->findOrFail($cardId);
-            $limit = $this->nonArchivedLimit($coverage, $at);
-            if ($this->activeCards($locked)->count() >= $limit) {
-                throw new ConflictHttpException('There is no room to restore another card.');
+        return $this->mutate($owner, function (User $locked, ?AccountEntitlement $coverage, CarbonImmutable $at) use ($cardId): Card {
+            $card = $locked->cards()->findOrFail($cardId);
+            if ($card->archived_at !== null) {
+                if ($this->entitlements->enforcementEnabled()
+                    && $this->activeCards($locked)->count() >= $this->nonArchivedLimit($coverage, $at)) {
+                    throw new ConflictHttpException('Your non-archived card allowance has been reached.');
+                }
+
+                $this->writeArchiveState($card, null);
             }
 
-            $this->writeArchiveState($card, null);
+            return $this->archiveResponseCard($card);
         });
+    }
+
+    private function archiveResponseCard(Card $card): Card
+    {
+        $card->refresh();
+        // Reconciliation has already materialized the effective state under the owner lock.
+        $card->effective_archived = $card->archived_at !== null;
+
+        return $card->load(['links', 'assets']);
     }
 
     public function swap(User $owner, string $activeId, string $archivedId): void

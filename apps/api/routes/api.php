@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\V1\AccountEntitlementController;
 use App\Http\Controllers\Api\V1\AppleWalletController;
 use App\Http\Controllers\Api\V1\CardAnalyticsController;
+use App\Http\Controllers\Api\V1\CardArchiveController;
 use App\Http\Controllers\Api\V1\CardAssetController;
 use App\Http\Controllers\Api\V1\CardController;
 use App\Http\Controllers\Api\V1\CardLinkController;
@@ -82,6 +83,10 @@ Route::prefix('v1')->name('api.v1.')->group(function () {
 
         Route::get('/cards', [CardController::class, 'index'])->name('cards.index');
         Route::post('/cards', [CardController::class, 'store'])->name('cards.store');
+        Route::put('/cards/{card}/archive', [CardArchiveController::class, 'store'])
+            ->whereUuid('card')->missing(fn () => CardArchiveController::notFound())->name('cards.archive.store');
+        Route::delete('/cards/{card}/archive', [CardArchiveController::class, 'destroy'])
+            ->whereUuid('card')->missing(fn () => CardArchiveController::notFound())->name('cards.archive.destroy');
         Route::get('/cards/{card}/analytics', CardAnalyticsController::class)->whereUuid('card')->name('cards.analytics');
         Route::get('/cards/{card}', [CardController::class, 'show'])->whereUuid('card')->name('cards.show');
         Route::patch('/cards/{card}', [CardController::class, 'update'])->whereUuid('card')->name('cards.update');

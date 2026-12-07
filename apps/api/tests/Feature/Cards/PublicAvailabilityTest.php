@@ -102,26 +102,30 @@ class PublicAvailabilityTest extends TestCase
         $card = Card::factory()->published()->create();
         $draft = Card::factory()->for($card->user)->create();
         $asset = $this->makePublicAsset($card);
-        $availability = app(CardAvailability::class);
         $path = self::PUBLIC_CARDS.$card->slug;
+        $private = '/api/v1/cards/'.$card->id;
 
         $this->getJson($path)->assertOk();
         $this->get(self::PUBLIC_CARDS.Card::factory()->published()->create()->slug.'/assets/'.$asset->id)->assertNotFound();
-        $availability->archive($card->user, $card->id);
+        $this->actingAs($card->user)->putJson($private.'/archive')->assertOk()
+            ->assertJsonPath('data.assets.0.id', $asset->id);
         $this->getJson($path)->assertNotFound()->assertExactJson(['message' => 'Card unavailable.']);
         $this->get($path.'/assets/'.$asset->id)->assertNotFound();
-        $private = '/api/v1/cards/'.$card->id;
-        $this->actingAs($card->user)->getJson($private)->assertOk();
+        $this->getJson($private)->assertOk();
+        $this->getJson($private.'/analytics')->assertOk();
         $this->get($private.'/assets/'.$asset->id.'/content')->assertOk();
         $this->patchJson($private, ['display_name' => 'Owner edited archive'])->assertOk();
         $this->postJson($private.'/links', ['type' => 'website', 'label' => 'Website', 'url' => 'https://example.com'])->assertCreated();
 
         $this->actingAs(User::factory()->create())->getJson($private)->assertNotFound();
         $this->get($private.'/assets/'.$asset->id.'/content')->assertNotFound();
-        $availability->restore($card->user, $card->id);
+        $this->actingAs($card->user)->deleteJson($private.'/archive')->assertOk()
+            ->assertJsonPath('data.assets.0.id', $asset->id)
+            ->assertJsonPath('data.links.0.label', 'Website');
         $this->getJson($path)->assertOk();
-        $availability->archive($draft->user, $draft->id);
-        $availability->restore($draft->user, $draft->id);
+        $draftArchive = '/api/v1/cards/'.$draft->id.'/archive';
+        $this->putJson($draftArchive)->assertOk();
+        $this->deleteJson($draftArchive)->assertOk();
         $this->getJson(self::PUBLIC_CARDS.$draft->slug)->assertNotFound()->assertExactJson(['message' => 'Card unavailable.']);
         $this->actingAs($card->user)->deleteJson($private)->assertNoContent();
         $this->getJson($path)->assertNotFound()->assertExactJson(['message' => 'Card unavailable.']);

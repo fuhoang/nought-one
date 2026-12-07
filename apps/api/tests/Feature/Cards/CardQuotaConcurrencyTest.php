@@ -142,26 +142,83 @@ class CardQuotaConcurrencyTest extends TestCase
         $this->assertSame(2, $owner->cards()->whereNull('archived_at')->count());
     }
 
-    public function test_concurrent_restorations_cannot_overfill_the_active_allowance(): void
+    #[DataProvider('restorationRaces')]
+    public function test_concurrent_restorations(bool $pro, int $limit, bool $duplicate, bool $enforced): void
     {
         $owner = User::factory()->create();
-        Card::factory()->for($owner)->create();
-        $archives = Card::factory()->for($owner)->count(2)->create();
-        foreach ($archives as $archive) {
-            app(CardAvailability::class)->archive($owner, $archive->id);
+        if ($pro) {
+            $this->grantCoverage($owner);
         }
+        Card::factory()->for($owner)->count($limit - 1)->create();
+        $archives = Card::factory()->for($owner)->count(2)->create(['archived_at' => now()]);
+        $operation = $enforced ? 'restore-api' : 'restore-api-unlimited';
 
         $this->lockOwner($owner);
-        $first = $this->startRequest($owner, $archives[0]->id, 'restore');
-        $second = $this->startRequest($owner, $archives[1]->id, 'restore');
+        $first = $this->startRequest($owner, $archives[0]->id, $operation);
+        $second = $this->startRequest($owner, $archives[$duplicate ? 0 : 1]->id, $operation);
         $this->waitForOwnerLock($first);
         $this->waitForOwnerLock($second);
         DB::commit();
 
-        $statuses = [$this->finishRequest($first)['status'], $this->finishRequest($second)['status']];
-        sort($statuses);
-        $this->assertSame([200, 409], $statuses);
-        $this->assertSame(2, $owner->cards()->whereNull('archived_at')->count());
+        $results = [$this->finishRequest($first), $this->finishRequest($second)];
+        usort($results, static fn (array $left, array $right): int => $left['status'] <=> $right['status']);
+        $conflict = $enforced && ! $duplicate;
+        $this->assertSame([200, $conflict ? 409 : 200], array_column($results, 'status'));
+        if ($conflict) {
+            $this->assertSame('restore_capacity_exceeded', $results[1]['body']['code']);
+        }
+        $this->assertSame($enforced ? $limit : $limit + 1, $owner->cards()->whereNull('archived_at')->count());
+        $this->assertSame($limit + 1, $owner->cards()->count());
+    }
+
+    public static function restorationRaces(): array
+    {
+        return [
+            'free' => [false, 2, false, true],
+            'pro' => [true, 10, false, true],
+            'duplicate' => [false, 2, true, true],
+            'unenforced' => [false, 2, false, false],
+        ];
+    }
+
+    #[DataProvider('archiveRaceOperations')]
+    public function test_restore_serializes_with_card_mutations(string $operation, int $status): void
+    {
+        $owner = User::factory()->create();
+        $active = Card::factory()->for($owner)->published()->create();
+        $archived = Card::factory()->for($owner)->published()->create(['archived_at' => now()]);
+        $unrelated = Card::factory()->create(['archived_at' => now()]);
+        $target = $operation === 'create' ? 'overlap-create' : $active->id;
+        if ($operation === 'reconcile') {
+            Card::factory()->for($owner)->count(2)->create();
+        }
+
+        $this->lockOwner($owner);
+        $restore = $this->startRequest($owner, $archived->id, 'restore-api');
+        $mutation = $this->startRequest($owner, $target, $operation);
+        $this->waitForOwnerLock($restore);
+        $this->waitForOwnerLock($mutation);
+        $independent = $this->startRequest($unrelated->user, $unrelated->id, 'restore-api');
+        $this->assertSame(200, $this->finishRequest($independent)['status']);
+        DB::commit();
+
+        $restoreResult = $this->finishRequest($restore);
+        $this->assertSame($operation === 'reconcile' ? 409 : 200, $restoreResult['status']);
+        $this->assertSame($status, $this->finishRequest($mutation)['status']);
+        $this->assertTrue($archived->refresh()->is_published);
+        $this->assertSame($operation === 'reconcile', $archived->archived_at !== null);
+        $this->assertLessThanOrEqual(2, $owner->cards()->whereNull('archived_at')->count());
+    }
+
+    public static function archiveRaceOperations(): array
+    {
+        return [
+            'archive' => ['archive-api', 200],
+            'create' => ['create', 409],
+            'delete' => ['delete-card', 204],
+            'publish' => ['publish', 200],
+            'reconcile' => ['reconcile', 200],
+        ];
     }
 
     public function test_concurrent_swaps_cannot_displace_the_same_active_card_twice(): void
@@ -320,6 +377,9 @@ class CardQuotaConcurrencyTest extends TestCase
             [$path, $method, $payload] = match ($operation) {
                 'public-read' => ['/api/v1/public/cards/'.$target, 'GET', null],
                 'public-event' => ['/api/v1/public/cards/'.$target.'/events', 'POST', ['event_type' => 'view']],
+                'restore-api', 'restore-api-unlimited' => ['/api/v1/cards/'.$target.'/archive', 'DELETE', null],
+                'archive-api' => ['/api/v1/cards/'.$target.'/archive', 'PUT', null],
+                'delete-card' => ['/api/v1/cards/'.$target, 'DELETE', null],
                 'create' => ['/api/v1/cards', 'POST', ['slug' => $target, 'display_name' => 'Concurrent card']],
                 default => ['/api/v1/cards/'.$target, 'PATCH', ['is_published' => true]],
             };
@@ -341,7 +401,7 @@ class CardQuotaConcurrencyTest extends TestCase
             'DB_CONNECTION' => 'pgsql',
             'DB_URL' => '',
             'DB_DATABASE' => 'nought_one_test',
-            'ENTITLEMENT_ENFORCEMENT_ENABLED' => 'true',
+            'ENTITLEMENT_ENFORCEMENT_ENABLED' => $operation === 'restore-api-unlimited' ? 'false' : 'true',
             'CACHE_STORE' => 'array',
             'SESSION_DRIVER' => 'array',
             'QUEUE_CONNECTION' => 'sync',

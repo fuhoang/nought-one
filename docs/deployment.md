@@ -801,7 +801,7 @@ also passed. These are local results, not deployed verification.
 
 | Follow-on work | Extension point and constraint |
 | --- | --- |
-| Archive management | Reuse `CardAvailability` for authorized selection, explicit restore and atomic swap. The current operations are internal; add owner-scoped API/UI only in the approved follow-on. |
+| Archive management | The owner-scoped archive and restore API is described below. Atomic swap and retention selection remain internal; customer-facing swap, selection and UI require an approved follow-on. |
 | Premium appearance | Start with `CardAppearance`, the authenticated editor and the public resource/renderers. Check the catalogue server-side, separate saved settings from public fallbacks, and only expose a flag once its feature is implemented. Cover branding removal, new templates and custom colours separately. |
 | Premium QR | Extend the current PNG generator and authorized asset path for validated colours and logo composition; retain the existing Free PNG and recheck scan readability. |
 | Premium analytics | Extend event collection and aggregation with an approved 90-day retention policy and stable link attribution. Pruned events and unlabelled historical clicks cannot be recovered. |
@@ -828,3 +828,29 @@ disclosures before live payments. Decide on database backups/PITR, an
 isolated restore rehearsal and external uptime monitoring; these remain
 deferred, not provisioned by the foundation. The existing Sanctum token
 schema issue is separate from the verified browser-session flow.
+
+### Customer archive and restoration API
+
+Use `PUT /api/v1/cards/{card}/archive` to archive an owned card and
+`DELETE /api/v1/cards/{card}/archive` to remove archive state, not the card.
+Both use the current Sanctum session and accept no state or capacity fields.
+Both return HTTP 200 with the private card resource on success, including
+`archived_at`, `effective_archived`, and unchanged `is_published`.
+Repeated archives preserve the timestamp; restoring a card that is already
+effectively non-archived succeeds. Responses are private and no-store.
+Unauthenticated or superseded sessions return 401; missing and foreign cards
+return indistinguishable 404 responses.
+
+An archive can include an unpublished card or the owner's last non-archived
+card. It remains privately manageable, still counts toward creation capacity,
+and is unavailable publicly. Restoration preserves publication intent and
+only makes a card eligible for public availability if it was published.
+
+With commercial enforcement disabled, there is no commercial restore cap.
+Otherwise the resolved non-archived allowance applies, independent of total
+ownership. A transition protects existing cards but grants no extra restore
+capacity. A full account returns HTTP 409 with `restore_capacity_exceeded`.
+Both operations use the owner lock and reconcile pending downgrade state before
+deciding whether to write. A rejected restore rolls back any reconciliation
+writes made in that transaction. Archive operations do not rewrite retention
+selections; archived selections remain ineligible while the card is archived.

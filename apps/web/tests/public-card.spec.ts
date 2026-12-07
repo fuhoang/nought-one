@@ -1,7 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { readFile, writeFile, rm } from 'node:fs/promises';
 import QRCode from 'qrcode';
-import { test, expect, png, setFixtureArchive } from './support/fixtures';
+import { test, expect, png } from './support/fixtures';
 
 const site = 'http://localhost:3011';
 
@@ -160,7 +160,7 @@ test('published card archive and restore invalidate pages, client navigation, do
     expect(response.headers()['cache-control']).toContain('no-store');
   }
 
-  setFixtureArchive(card, true);
+  expect((await mutate('PUT', `/api/v1/cards/${card.id}/archive`)).status()).toBe(200);
   const archived = await page.reload();
   expect(archived?.status()).toBe(404);
   expect(archived?.headers()['cache-control']).toContain('no-store');
@@ -185,7 +185,7 @@ test('published card archive and restore invalidate pages, client navigation, do
   await expect(entry.getByText('Archived', { exact: true })).toBeVisible();
   await expect(entry.getByRole('link', { name: /View public card/ })).toHaveCount(0);
 
-  setFixtureArchive(card, false);
+  expect((await mutate('DELETE', `/api/v1/cards/${card.id}/archive`)).status()).toBe(200);
   await page.reload();
   await entry.getByRole('link', { name: /View public card/ }).click();
   await expect(page).toHaveURL(`${site}${path}`);

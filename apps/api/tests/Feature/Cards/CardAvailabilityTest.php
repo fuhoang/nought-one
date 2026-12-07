@@ -214,6 +214,7 @@ class CardAvailabilityTest extends TestCase
         $availability = app(CardAvailability::class);
         $availability->archive($owner, $draft->id);
         $availability->archive($owner, $extra->id);
+        config(['entitlements.enforcement_enabled' => true]);
         $availability->restore($owner, $draft->id);
         $this->assertFalse($draft->fresh()->is_published);
 
@@ -229,7 +230,6 @@ class CardAvailabilityTest extends TestCase
         $this->assertNull($extra->fresh()->archived_at);
         $this->assertSame(3, $owner->cards()->count());
 
-        config(['entitlements.enforcement_enabled' => true]);
         $this->actingAs($owner)->postJson('/api/v1/cards', ['slug' => 'blocked', 'display_name' => 'Blocked'])
             ->assertConflict()->assertJsonPath('code', 'card_quota_exceeded');
 
