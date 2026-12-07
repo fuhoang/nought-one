@@ -10,6 +10,7 @@ use App\Http\Controllers\Api\V1\CardLinkController;
 use App\Http\Controllers\Api\V1\PublicCardAssetController;
 use App\Http\Controllers\Api\V1\PublicCardController;
 use App\Http\Controllers\Api\V1\PublicCardEventController;
+use App\Http\Controllers\Api\V1\RetentionSelectionController;
 use App\Http\Controllers\Api\V1\WalletQrController;
 use App\Http\Middleware\EnsureCurrentSession;
 use App\Http\Middleware\ThrottleCardEvents;
@@ -83,6 +84,9 @@ Route::prefix('v1')->name('api.v1.')->group(function () {
 
         Route::get('/cards', [CardController::class, 'index'])->name('cards.index');
         Route::post('/cards', [CardController::class, 'store'])->name('cards.store');
+        Route::post('/cards/swap', [CardArchiveController::class, 'swap'])->name('cards.swap');
+        Route::get('/me/retention-selections', [RetentionSelectionController::class, 'show'])->name('retention-selections.show');
+        Route::put('/me/retention-selections', [RetentionSelectionController::class, 'update'])->name('retention-selections.update');
         Route::put('/cards/{card}/archive', [CardArchiveController::class, 'store'])
             ->whereUuid('card')->missing(fn () => CardArchiveController::notFound())->name('cards.archive.store');
         Route::delete('/cards/{card}/archive', [CardArchiveController::class, 'destroy'])

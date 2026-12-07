@@ -131,6 +131,44 @@ class PublicAvailabilityTest extends TestCase
         $this->getJson($path)->assertNotFound()->assertExactJson(['message' => 'Card unavailable.']);
     }
 
+    public function test_customer_swap_updates_public_availability_without_changing_private_card_data(): void
+    {
+        config(['cors.allowed_origins' => ['http://localhost:3000']]);
+        $outgoing = Card::factory()->published()->create(['theme_settings' => ['mode' => 'dark', 'accent' => 'blue']]);
+        $incoming = Card::factory()->for($outgoing->user)->published()->create(['archived_at' => now()]);
+        $outgoingAsset = $this->makePublicAsset($outgoing);
+        $incomingAsset = $this->makePublicAsset($incoming);
+        $outgoingPath = self::PUBLIC_CARDS.$outgoing->slug;
+        $incomingPath = self::PUBLIC_CARDS.$incoming->slug;
+        $event = ['event_type' => 'view'];
+        $headers = ['Origin' => 'http://localhost:3000'];
+        $this->postJson($outgoingPath.'/events', $event, $headers)->assertNoContent();
+        $this->getJson($incomingPath)->assertNotFound();
+        $this->actingAs($outgoing->user)->postJson('/api/v1/cards/'.$outgoing->id.'/links', [
+            'type' => 'website', 'label' => 'Website', 'url' => 'https://example.com',
+        ])->assertCreated();
+        app(CardAvailability::class)->saveSelection($outgoing->user, [$outgoing->id]);
+
+        $this->postJson('/api/v1/cards/swap', ['archive_card_id' => $outgoing->id, 'restore_card_id' => $incoming->id])
+            ->assertOk()
+            ->assertJsonPath('data.archived_card.slug', $outgoing->slug)
+            ->assertJsonPath('data.archived_card.is_published', true)
+            ->assertJsonPath('data.archived_card.theme_settings', $outgoing->theme_settings)
+            ->assertJsonPath('data.archived_card.assets.0.id', $outgoingAsset->id)
+            ->assertJsonPath('data.archived_card.links.0.label', 'Website')
+            ->assertJsonPath('data.restored_card.assets.0.id', $incomingAsset->id);
+
+        $this->getJson($outgoingPath)->assertNotFound()->assertHeader('Cache-Control', 'no-store, private');
+        $this->get($outgoingPath.'/assets/'.$outgoingAsset->id)->assertNotFound();
+        $this->postJson($outgoingPath.'/events', $event, $headers)->assertNotFound();
+        $this->getJson($incomingPath)->assertOk();
+        $this->get($incomingPath.'/assets/'.$incomingAsset->id)->assertOk();
+        $this->postJson($incomingPath.'/events', $event, $headers)->assertNoContent();
+        $this->getJson('/api/v1/cards/'.$outgoing->id.'/analytics')->assertOk();
+        $this->assertSame(1, $outgoing->events()->count());
+        $this->assertDatabaseHas('card_retention_selections', ['slot' => 1, 'card_id' => $outgoing->id]);
+    }
+
     private function makePublicAsset(Card $card): CardAsset
     {
         Storage::fake('card_assets')->put('test/avatar.png', 'asset bytes');

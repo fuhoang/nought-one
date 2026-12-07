@@ -43,7 +43,7 @@ return Application::configure(basePath: dirname(__DIR__))
                 ], $status, $headers);
             }
 
-            if ($walletIssue || request()->is('forgot-password', 'reset-password', 'email/*', 'api/v1/me/entitlements', 'api/v1/cards/*/analytics', 'api/v1/cards/*/archive', 'api/v1/wallet/*', 'api/v1/public/cards/*', 'api/v1/public/wallet/qr', 'api/v1/public/wallet/qr/*')) {
+            if ($walletIssue || request()->is('forgot-password', 'reset-password', 'email/*', 'api/v1/me/entitlements', 'api/v1/me/retention-selections', 'api/v1/cards/swap', 'api/v1/cards/*/analytics', 'api/v1/cards/*/archive', 'api/v1/wallet/*', 'api/v1/public/cards/*', 'api/v1/public/wallet/qr', 'api/v1/public/wallet/qr/*')) {
                 $response->headers->set('Cache-Control', 'private, no-store');
             }
 

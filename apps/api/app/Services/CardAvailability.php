@@ -5,12 +5,15 @@ namespace App\Services;
 use App\Models\AccountEntitlement;
 use App\Models\Card;
 use App\Models\User;
+use App\Support\PlanId;
 use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Database\Connection;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\JoinClause;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use stdClass;
@@ -18,6 +21,8 @@ use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 final class CardAvailability
 {
+    public const MAX_RETENTION_SELECTIONS = 2;
+
     public function __construct(private readonly Entitlements $entitlements) {}
 
     public function isPubliclyAvailable(Card $card, CarbonImmutable $at): bool
@@ -53,8 +58,8 @@ final class CardAvailability
         return $retained === null || in_array($card->id, $retained, true) ? $card : null;
     }
 
-    /** @return array{coverage: ?AccountEntitlement, total: int, non_archived: int, retained_ids: list<string>|null} */
-    public function ownerSnapshot(User $owner, CarbonImmutable $at): array
+    /** @return array{coverage: ?AccountEntitlement, total: int, non_archived: int, retained_ids: list<string>|null, selections?: list<array{slot: int, card_id: string, non_archived: bool}>} */
+    public function ownerSnapshot(User $owner, CarbonImmutable $at, bool $includeSelections = false): array
     {
         $connection = $owner->getConnection();
         $counts = $connection->table('cards')->whereColumn('cards.user_id', 'users.id')
@@ -70,6 +75,18 @@ final class CardAvailability
             $query->selectRaw('array_to_json(ARRAY('.$candidates->toSql().')) as retention_snapshot', $candidates->getBindings());
         }
 
+        if ($includeSelections) {
+            $selections = $connection->table('card_retention_selections as saved')
+                ->join('cards as selected', function (JoinClause $join): void {
+                    $join->on('selected.id', '=', 'saved.card_id')->on('selected.user_id', '=', 'saved.user_id');
+                })
+                ->whereColumn('saved.user_id', 'users.id')
+                ->select('saved.slot', 'saved.card_id')
+                ->selectRaw('selected.archived_at IS NULL as non_archived')
+                ->orderBy('saved.slot');
+            $query->selectRaw('(SELECT coalesce(json_agg(choice ORDER BY choice.slot), \'[]\'::json) FROM ('.$selections->toSql().') as choice) as saved_selections', $selections->getBindings());
+        }
+
         /** @var stdClass $row */
         $row = $query->firstOrFail();
         $coverage = $this->snapshotCoverage($row->coverage_snapshot);
@@ -80,6 +97,7 @@ final class CardAvailability
             'total' => (int) $row->total,
             'non_archived' => $retained === null ? (int) $row->non_archived : count($retained),
             'retained_ids' => $retained,
+            ...($includeSelections ? ['selections' => json_decode($row->saved_selections, true, flags: JSON_THROW_ON_ERROR)] : []),
         ];
     }
 
@@ -123,7 +141,7 @@ final class CardAvailability
     /** @param list<string> $cardIds */
     public function saveSelection(User $owner, array $cardIds): void
     {
-        if (count($cardIds) > 2 || count(array_unique($cardIds)) !== count($cardIds)
+        if (count($cardIds) > self::MAX_RETENTION_SELECTIONS || count(array_unique($cardIds)) !== count($cardIds)
             || count(array_filter($cardIds, Str::isUuid(...))) !== count($cardIds)) {
             throw ValidationException::withMessages(['cards' => 'Select up to two different cards.']);
         }
@@ -133,15 +151,78 @@ final class CardAvailability
                 throw ValidationException::withMessages(['cards' => 'Select non-archived cards belonging to this account.']);
             }
 
-            $connection = $locked->getConnection();
-            $connection->table('card_retention_selections')->where('user_id', $locked->id)->delete();
-
+            $selections = [];
             foreach (array_values($cardIds) as $index => $cardId) {
-                $connection->table('card_retention_selections')->insert([
-                    'user_id' => $locked->id, 'card_id' => $cardId, 'slot' => $index + 1,
-                ]);
+                $selections[$index + 1] = $cardId;
             }
+            $this->writeSelections($locked, $selections);
         });
+    }
+
+    public function retentionSelections(User $owner, CarbonImmutable $at): array
+    {
+        $snapshot = $this->ownerSnapshot($owner, $at, includeSelections: true);
+        $retained = $snapshot['retained_ids'];
+
+        return [
+            'can_update' => $this->canUpdateSelections($snapshot['coverage'], $at),
+            'max_selections' => self::MAX_RETENTION_SELECTIONS,
+            'selections' => array_map(static fn (array $selection): array => [
+                'slot' => $selection['slot'],
+                'card_id' => $selection['card_id'],
+                'eligible' => $selection['non_archived']
+                    && ($retained === null || in_array($selection['card_id'], $retained, true)),
+            ], $snapshot['selections']),
+        ];
+    }
+
+    /**
+     * @param  array<int, string>  $expected
+     * @param  array<int, string>  $desired
+     */
+    public function replaceRetentionSelections(User $owner, array $expected, array $desired): array
+    {
+        return $this->mutate($owner, function (User $locked, ?AccountEntitlement $coverage, CarbonImmutable $at) use ($expected, $desired): array {
+            if (! $this->canUpdateSelections($coverage, $at)) {
+                throw $this->mutationError(403, 'retention_selection_unavailable', 'Retention selections cannot be updated right now.');
+            }
+
+            $current = $locked->getConnection()->table('card_retention_selections')
+                ->where('user_id', $locked->id)->orderBy('slot')->pluck('card_id', 'slot')->all();
+            if ($expected !== $current) {
+                throw $this->mutationError(409, 'retention_selection_conflict', 'Your retention selections have changed.');
+            }
+
+            // An unchanged pair can remain saved even if its card is archived.
+            $changed = array_diff_assoc($desired, $current);
+            if ($changed !== [] && $this->activeCards($locked)->whereIn('id', array_values($changed))->count() !== count($changed)) {
+                throw ValidationException::withMessages(['selections' => 'Select eligible cards belonging to this account.']);
+            }
+
+            if ($desired !== $current) {
+                $this->writeSelections($locked, $desired);
+            }
+
+            return $this->retentionSelections($locked, $at);
+        });
+    }
+
+    private function canUpdateSelections(?AccountEntitlement $coverage, CarbonImmutable $at): bool
+    {
+        return $this->entitlements->enforcementEnabled()
+            && ($this->entitlements->effectivePlan($coverage, $at) === PlanId::Pro
+                || $this->entitlements->inTransition($coverage, $at));
+    }
+
+    /** @param array<int, string> $selections */
+    private function writeSelections(User $owner, array $selections): void
+    {
+        $table = $owner->getConnection()->table('card_retention_selections');
+        (clone $table)->where('user_id', $owner->id)->delete();
+
+        foreach ($selections as $slot => $cardId) {
+            $table->insert(['user_id' => $owner->id, 'card_id' => $cardId, 'slot' => $slot]);
+        }
     }
 
     public function archive(User $owner, string $cardId): Card
@@ -188,9 +269,48 @@ final class CardAvailability
             $active = $this->activeCards($locked)->findOrFail($activeId);
             $archived = $locked->cards()->whereNotNull('archived_at')->findOrFail($archivedId);
 
-            $this->writeArchiveState($active, $at);
-            $this->writeArchiveState($archived, null);
+            $this->exchangeArchiveStates($active, $archived, $at);
         });
+    }
+
+    /** @return array{archived_card: Card, restored_card: Card} */
+    public function swapForOwner(User $owner, string $activeId, string $archivedId): array
+    {
+        return $this->mutate($owner, function (User $locked, ?AccountEntitlement $coverage, CarbonImmutable $at) use ($activeId, $archivedId): array {
+            $cards = $locked->cards()->whereIn('id', [$activeId, $archivedId])->get()->keyBy('id');
+            $active = $cards->get($activeId);
+            $archived = $cards->get($archivedId);
+            if ($active === null || $archived === null) {
+                throw new ModelNotFoundException;
+            }
+
+            if ($active->archived_at !== null || $archived->archived_at === null) {
+                throw $this->mutationError(409, 'swap_state_conflict', 'The cards are no longer in the expected archive states.');
+            }
+
+            if ($this->entitlements->enforcementEnabled() && $this->activeCards($locked)->count() > $this->nonArchivedLimit($coverage, $at)) {
+                throw $this->mutationError(409, 'swap_capacity_exceeded', 'Your non-archived card count exceeds your allowance.');
+            }
+
+            $this->exchangeArchiveStates($active, $archived, $at);
+
+            return [
+                'archived_card' => $this->archiveResponseCard($active),
+                'restored_card' => $this->archiveResponseCard($archived),
+            ];
+        });
+    }
+
+    private function exchangeArchiveStates(Card $active, Card $archived, CarbonImmutable $at): void
+    {
+        $this->writeArchiveState($active, $at);
+        $this->writeArchiveState($archived, null);
+    }
+
+    private function mutationError(int $status, string $code, string $message): HttpResponseException
+    {
+        return new HttpResponseException(response()->json(['message' => $message, 'code' => $code], $status)
+            ->header('Cache-Control', 'private, no-store'));
     }
 
     /** @return list<string>|null Null means no commercial restriction on non-archived cards. */

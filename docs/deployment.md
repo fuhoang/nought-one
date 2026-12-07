@@ -801,7 +801,7 @@ also passed. These are local results, not deployed verification.
 
 | Follow-on work | Extension point and constraint |
 | --- | --- |
-| Archive management | The owner-scoped archive and restore API is described below. Atomic swap and retention selection remain internal; customer-facing swap, selection and UI require an approved follow-on. |
+| Archive management | The owner-scoped archive, restore, swap and retention APIs are described below. Customer-facing UI is a separate slice. |
 | Premium appearance | Start with `CardAppearance`, the authenticated editor and the public resource/renderers. Check the catalogue server-side, separate saved settings from public fallbacks, and only expose a flag once its feature is implemented. Cover branding removal, new templates and custom colours separately. |
 | Premium QR | Extend the current PNG generator and authorized asset path for validated colours and logo composition; retain the existing Free PNG and recheck scan readability. |
 | Premium analytics | Extend event collection and aggregation with an approved 90-day retention policy and stable link attribution. Pruned events and unlabelled historical clicks cannot be recovered. |
@@ -854,3 +854,62 @@ Both operations use the owner lock and reconcile pending downgrade state before
 deciding whether to write. A rejected restore rolls back any reconciliation
 writes made in that transaction. Archive operations do not rewrite retention
 selections; archived selections remain ineligible while the card is archived.
+
+### Customer atomic swap and retention selections API
+
+These endpoints use the current Sanctum session, stateful CSRF for writes,
+and private, no-store success and error responses. The owner comes from the
+session, never from the payload.
+
+- `POST /api/v1/cards/swap` accepts distinct UUIDs in `archive_card_id` and
+  `restore_card_id`. An HTTP 200 response contains complete private card
+  resources at `data.archived_card` and `data.restored_card`. The outgoing
+  card must be non-archived and the incoming card archived after reconciliation.
+  Missing or foreign cards both return 404; invalid input returns 422.
+  Unexpected states, including an immediate repeat, return HTTP 409 with
+  `swap_state_conflict`. After an ambiguous response, refetch before retrying;
+  a conflict is not a receipt for the original request.
+- `GET /api/v1/me/retention-selections` reads preferences without persisting
+  any archive changes. The `data` object contains `can_update`,
+  `max_selections` (2), and ordered `selections` with `slot`, `card_id`,
+  and `eligible`. Only occupied slots are returned, including saved but
+  ineligible archived cards. It is available even with enforcement off.
+- `PUT /api/v1/me/retention-selections` accepts two required JSON lists,
+  `expected_selections` and `selections`, of zero to two objects containing
+  integer `slot` (1 or 2) and UUID `card_id`. The desired list replaces the
+  entire saved set; an empty desired list clears it. UUID case and array order
+  do not affect comparison. Success returns the same HTTP 200 shape as GET.
+  Missing, foreign, or newly ineligible choices return the same 422 validation
+  error. New or moved choices must be non-archived; an existing archived
+  choice can stay in its original slot or be omitted. Slots are not compacted.
+
+Swaps are uncapped with enforcement off. With enforcement on, a count-neutral
+exchange must leave the non-archived count at or below the plan allowance.
+An active transition protects existing cards but does not expand the allowance;
+an over-limit exchange returns HTTP 409 with `swap_capacity_exceeded`. A swap
+preserves both cards' publication intent, content, and saved preference rows.
+New public requests use the existing availability boundary; restoring a draft
+does not publish it, and previously delivered copies cannot be recalled.
+
+Retention writes require enforcement and either effective Pro (including
+eligible renewal grace) or an independently active transition. The transition
+can permit edits despite suspension or revocation of paid coverage. Otherwise
+PUT returns HTTP 403 with `retention_selection_unavailable`. Coverage, grace
+and transition end boundaries are exclusive and evaluated in UTC after the
+owner lock is acquired. Replacement compares the persisted pair set, not
+eligibility flags. A mismatch returns HTTP 409 with
+`retention_selection_conflict`; clients must refetch before resubmitting.
+An intervening change that returns to exactly the same slot/card set cannot
+be detected by this comparison.
+
+Both writes reconcile pending archives under the same owner lock before
+applying requested changes. Reconciliation and all requested writes roll back
+together on rejection or failure. Archiving keeps saved preferences;
+restoration can make them eligible again, and deletion cascades. Neither a
+swap nor a preference write rewrites the deterministic fallback order.
+
+Verify with the focused `CardManagementApiTest`, `PublicAvailabilityTest`,
+and `CardQuotaConcurrencyTest` suites, then the full Laravel suite on
+disposable PostgreSQL as described in [CI](ci.md). Exercise both enforcement
+modes and use the existing local browser harness for public availability
+regression. These checks do not constitute live CDN or Wallet verification.
