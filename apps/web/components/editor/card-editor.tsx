@@ -2,9 +2,10 @@
 /* eslint-disable @next/next/no-location-assign-relative-destination -- Document navigation ensures beforeunload covers editor exits, including browser Back. */
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { apiRequest, ApiError } from '@/lib/browser-api';
-import { profileDraft, profileFields, type Card, type CardAsset, type CardLink, type ProfileDraft } from '@/lib/cards';
+import { cardPath, hasArchiveStatus, profileDraft, profileFields, type Card, type CardAsset, type CardLink, type ProfileDraft } from '@/lib/cards';
 import { useConfirmation } from './confirm-dialog';
 import { LinksEditor } from './links-editor';
+import { useEditorOperation, type EditorOperation } from './editor-operation';
 import { AssetsEditor } from './assets-editor';
 import { appearanceOf, type Appearance } from '@/lib/card-appearance';
 import { AppearanceEditor } from './appearance-editor';
@@ -18,12 +19,19 @@ export function errorMessage(error: unknown, onUnauthorized: () => void) {
   if (error instanceof ApiError && Object.keys(error.fields).length) return Object.values(error.fields).flat().join(' ');
   return error instanceof Error ? error.message : 'The change could not be saved. Please try again.';
 }
-export function CardEditor({ origin, site, id, locked, onUnauthorized }: { origin: string; site: string; id?: string; locked: boolean; onUnauthorized: () => void }) {
+export function CardEditor({ origin, site, id, locked, authority, onUnauthorized }: { origin: string; site: string; id?: string; locked: boolean; authority: AbortSignal; onUnauthorized: () => void }) {
   const [card, setCard] = useState<Card | null>(null);
   const [quotaRejected, setQuotaRejected] = useState(false);
+  const [statusCheck, setStatusCheck] = useState<'ready' | 'checking' | 'error'>('ready');
+  const [statusError, setStatusError] = useState('');
+  const statusRequest = useRef<AbortController | null>(null);
+  const statusPending = useRef(false);
+  const resumeStatus = useRef<(() => void) | null>(null);
+  const wasLocked = useRef(locked);
   const { state: entitlement, refresh: refreshEntitlements } = useEntitlements(origin, onUnauthorized, !id && !locked);
   const creationBlocked = !id && (entitlement.status === 'ready' ? !entitlement.data.cards.can_create : quotaRejected);
-  const publiclyPublished = card?.is_published && !card.effective_archived;
+  const publiclyPublished = statusCheck === 'ready' && card?.is_published && !card.effective_archived;
+  const mayHavePublicUrl = !!card && (statusCheck !== 'ready' || (card.is_published && !card.effective_archived));
   const [draft, setDraft] = useState<ProfileDraft>(profileDraft());
   const [saved, setSaved] = useState<ProfileDraft>(profileDraft());
   const [appearance, setAppearance] = useState<Appearance>(appearanceOf());
@@ -34,8 +42,7 @@ export function CardEditor({ origin, site, id, locked, onUnauthorized }: { origi
   const [loading, setLoading] = useState(!!id);
   const [loadError, setLoadError] = useState('');
   const [attempt, setAttempt] = useState(0);
-  const [busy, setBusy] = useState(false);
-  const running = useRef(false);
+  const { busy, active, begin: beginOperation, finish: finishOperation } = useEditorOperation(authority, locked);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [fields, setFields] = useState<Record<string, string[]>>({});
@@ -46,75 +53,173 @@ export function CardEditor({ origin, site, id, locked, onUnauthorized }: { origi
   const dirty = profileDirty || appearanceDirty || Object.values(dirtyParts).some(Boolean);
   const allowLeave = useRef(false);
   const feedback = useRef<HTMLParagraphElement>(null);
-  const { confirm, modal } = useConfirmation(locked);
+  const { confirm, modal } = useConfirmation(locked, authority);
   useEffect(() => {
-    function warn(event: BeforeUnloadEvent) { if ((dirty || running.current) && !allowLeave.current) { event.preventDefault(); event.returnValue = ''; } }
+    function warn(event: BeforeUnloadEvent) { if ((dirty || active.current?.isCurrent()) && !allowLeave.current) { event.preventDefault(); event.returnValue = ''; } }
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [dirty]);
+  }, [dirty, active]);
+  const cardId = card?.id;
   useEffect(() => {
-    if (!id) return;
+    if (!id || id === cardId || locked || authority.aborted) return;
     const controller = new AbortController();
     const request = /^[a-f0-9-]{36}$/i.test(id)
       ? apiRequest<{ data: Card }>(origin, `/api/v1/cards/${id}`, { signal: controller.signal })
       : Promise.reject(new ApiError(404, 'This card is unavailable.'));
     request.then(({ data }) => {
-      if (controller.signal.aborted) return;
-      setCard(data); setDraft(profileDraft(data)); setSaved(profileDraft(data)); setAppearance(appearanceOf(data)); setSavedAppearance(appearanceOf(data)); setLoading(false);
+      if (controller.signal.aborted || authority.aborted) return;
+      setCard(data); setDraft(profileDraft(data)); setSaved(profileDraft(data)); setAppearance(appearanceOf(data)); setSavedAppearance(appearanceOf(data)); setLoadError(''); setLoading(false);
     }).catch(error => {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || authority.aborted) return;
       setLoadError(errorMessage(error, onUnauthorized)); setLoading(false);
     });
     return () => controller.abort();
-  }, [origin, id, attempt, onUnauthorized]);
-  function begin() { if (running.current || locked) return false; running.current = true; setBusy(true); setError(''); setMessage(''); return true; }
-  function finish() { running.current = false; setBusy(false); }
-  function fail(error: unknown) { setError(errorMessage(error, onUnauthorized)); if (error instanceof ApiError) setFields(error.fields); requestAnimationFrame(() => feedback.current?.focus()); }
+  }, [origin, id, cardId, locked, authority, attempt, onUnauthorized]);
+  const refreshStatus = useCallback(function drainStatus() {
+    if (!id || id !== cardId || locked || authority.aborted || active.current?.isCurrent() || statusRequest.current) return;
+    if (!statusPending.current) return;
+    statusPending.current = false;
+    const request = new AbortController();
+    statusRequest.current = request;
+    setStatusCheck('checking');
+    setStatusError('');
+    apiRequest<{ data: Card }>(origin, cardPath(id), { signal: request.signal }).then(response => {
+      if (request.signal.aborted || authority.aborted) return;
+      const status = response?.data;
+      if (!hasArchiveStatus(status, id)) throw new Error('Invalid card status');
+      setCard(previous => previous?.id === id ? {
+        ...previous, archived_at: status.archived_at, effective_archived: status.effective_archived, is_published: status.is_published,
+      } : previous);
+      setStatusCheck('ready');
+    }).catch(failure => {
+      if (request.signal.aborted || authority.aborted) return;
+      if (failure instanceof ApiError && failure.status === 401) { statusPending.current = false; onUnauthorized(); return; }
+      setStatusCheck('error');
+      setStatusError(failure instanceof ApiError && failure.status === 404
+        ? 'This card is no longer available. Your unsaved work is still here.'
+        : 'We couldn’t check this card’s public status. Your unsaved work is still here.');
+    }).finally(() => {
+      if (statusRequest.current !== request) return;
+      statusRequest.current = null;
+      drainStatus();
+    });
+  }, [cardId, id, locked, authority, active, onUnauthorized, origin]);
+  useEffect(() => {
+    if (locked) { wasLocked.current = true; return; }
+    if (!id || id !== cardId) return;
+    let frame: number | null = null;
+    const schedule = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        refreshStatus();
+      });
+    };
+    const resume = () => {
+      if (document.visibilityState !== 'visible') return;
+      statusPending.current = true;
+      schedule();
+    };
+    resumeStatus.current = schedule;
+    if (wasLocked.current) { wasLocked.current = false; resume(); }
+    window.addEventListener('focus', resume);
+    window.addEventListener('pageshow', resume);
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      window.removeEventListener('focus', resume);
+      window.removeEventListener('pageshow', resume);
+      document.removeEventListener('visibilitychange', resume);
+      if (frame !== null) cancelAnimationFrame(frame);
+      resumeStatus.current = null;
+      if (authority.aborted) wasLocked.current = true;
+      statusPending.current = false;
+      statusRequest.current?.abort();
+      statusRequest.current = null;
+    };
+  }, [cardId, id, locked, authority, refreshStatus]);
+
+  function begin() {
+    const operation = beginOperation();
+    if (!operation) return null;
+    if (statusRequest.current) {
+      statusPending.current = true;
+      statusRequest.current.abort();
+      statusRequest.current = null;
+      setStatusCheck('error');
+      setStatusError('Public status hasn’t been confirmed. Check it again before sharing.');
+    }
+    setError(''); setMessage(''); return operation;
+  }
+  function finish(operation: EditorOperation) {
+    if (finishOperation(operation) && statusPending.current) resumeStatus.current?.();
+  }
+  function focusFeedback(operation: EditorOperation) {
+    requestAnimationFrame(() => { if (operation.canReport()) feedback.current?.focus(); });
+  }
+  function fail(error: unknown, operation: EditorOperation) {
+    if (!operation.isCurrent()) return;
+    setError(errorMessage(error, onUnauthorized));
+    if (error instanceof ApiError) setFields(error.fields);
+    focusFeedback(operation);
+  }
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (creationBlocked || !begin()) return;
+    const operation = creationBlocked ? null : begin();
+    if (!operation) return;
     setFields({});
     try {
-      if (publiclyPublished && draft.slug !== saved.slug && !await confirm('Change public URL?', 'The old link and previously shared QR codes will stop working. Save this new public URL?', 'Save new URL')) return;
+      if (mayHavePublicUrl && draft.slug !== saved.slug && !await confirm('Change public URL?', 'The old link and previously shared QR codes will stop working. Save this new public URL?', 'Save new URL')) return;
       const payload = Object.fromEntries(profileFields.map(key => [key, ['slug', 'display_name'].includes(key) ? draft[key] : draft[key] || null]));
-      const { data } = await apiRequest<{ data: Card }>(origin, card ? `/api/v1/cards/${card.id}` : '/api/v1/cards', { method: card ? 'PATCH' : 'POST', data: { ...payload, ...(card ? {} : { is_published: false, template_key: 'minimal' }) } });
+      const { data } = await apiRequest<{ data: Card }>(origin, card ? `/api/v1/cards/${card.id}` : '/api/v1/cards', { method: card ? 'PATCH' : 'POST', data: { ...payload, ...(card ? {} : { is_published: false, template_key: 'minimal' }) }, canDispatch: operation.isCurrent });
+      if (!operation.isCurrent()) return;
+      setStatusCheck('ready');
       setCard(previous => previous ? { ...data, links: previous.links, assets: previous.assets } : data); setDraft(profileDraft(data)); setSaved(profileDraft(data)); setMessage('Profile saved.');
       if (!card) { allowLeave.current = true; window.location.replace(`/dashboard/cards/${data.id}/edit`); }
     } catch (error) {
+      if (!operation.isCurrent()) return;
       if (!id && isCardQuotaConflict(error)) {
         setQuotaRejected(true);
         refreshEntitlements();
-        requestAnimationFrame(() => feedback.current?.focus());
-      } else fail(error);
-    } finally { finish(); }
+        focusFeedback(operation);
+      } else fail(error, operation);
+    } finally { finish(operation); }
   }
   async function saveAppearance() {
-    if (!card || !begin()) return;
+    const operation = card && begin();
+    if (!card || !operation) return;
     setFields({});
     try {
-      const { data } = await apiRequest<{ data: Card }>(origin, `/api/v1/cards/${card.id}`, { method: 'PATCH', data: appearance });
-      setCard(previous => previous && { ...previous, template_key: data.template_key, theme_settings: data.theme_settings, archived_at: data.archived_at, effective_archived: data.effective_archived });
+      const { data } = await apiRequest<{ data: Card }>(origin, `/api/v1/cards/${card.id}`, { method: 'PATCH', data: appearance, canDispatch: operation.isCurrent });
+      if (!operation.isCurrent()) return;
+      setCard(previous => previous && { ...previous, template_key: data.template_key, theme_settings: data.theme_settings, archived_at: data.archived_at, effective_archived: data.effective_archived, is_published: data.is_published });
+      setStatusCheck('ready');
       const persisted = appearanceOf(data);
       setAppearance(persisted); setSavedAppearance(persisted); setMessage('Appearance saved. Profile edits remain separate.');
-    } catch (error) { fail(error); } finally { finish(); }
+    } catch (error) { fail(error, operation); } finally { finish(operation); }
   }
   async function publication() {
-    if (!card || !begin()) return;
+    const operation = card && begin();
+    if (!card || !operation) return;
     try {
       const action = card.is_published ? 'Unpublish' : 'Publish';
       if (!await confirm(`${action} this card?`, card.is_published ? 'Your public card, contact download and public images will become unavailable.' : 'Your saved profile, visible links and images will become public. Unsaved profile and appearance edits will not be included.', action)) return;
-      const { data } = await apiRequest<{ data: Card }>(origin, `/api/v1/cards/${card.id}`, { method: 'PATCH', data: { is_published: !card.is_published } });
+      const { data } = await apiRequest<{ data: Card }>(origin, `/api/v1/cards/${card.id}`, { method: 'PATCH', data: { is_published: !card.is_published }, canDispatch: operation.isCurrent });
+      if (!operation.isCurrent()) return;
       setCard(previous => previous && { ...previous, is_published: data.is_published, archived_at: data.archived_at, effective_archived: data.effective_archived });
+      setStatusCheck('ready');
       setMessage(data.effective_archived ? 'Publication preference saved. This card is archived and not public.' : data.is_published ? 'Card published. Unsaved profile and appearance edits remain unsaved.' : 'Card unpublished.');
-    } catch (error) { fail(error); } finally { finish(); }
+    } catch (error) { fail(error, operation); } finally { finish(operation); }
   }
   async function remove() {
-    if (!card || !begin()) return;
+    const operation = card && begin();
+    if (!card || !operation) return;
     try {
       if (!await confirm('Delete this card?', 'This permanently deletes the card, its links and images. Unsaved edits will also be lost. This cannot be undone.', 'Delete card')) return;
-      await apiRequest(origin, `/api/v1/cards/${card.id}`, { method: 'DELETE' });
+      await apiRequest(origin, `/api/v1/cards/${card.id}`, { method: 'DELETE', canDispatch: operation.isCurrent });
+      if (!operation.isCurrent()) return;
+      statusPending.current = false;
       allowLeave.current = true; window.location.assign('/dashboard');
-    } catch (error) { fail(error); } finally { finish(); }
+    } catch (error) { fail(error, operation); } finally { finish(operation); }
   }
   const labels: Record<keyof ProfileDraft, string> = { display_name: 'Display name', slug: 'Public URL slug', job_title: 'Job title', company: 'Company', bio: 'Bio', phone: 'Phone', email: 'Contact email', website: 'Website', location: 'Location' };
   const limits: Partial<Record<keyof ProfileDraft, number>> = { display_name: 150, slug: 100, job_title: 150, company: 150, phone: 30, email: 255, website: 2048, location: 255 };
@@ -134,12 +239,15 @@ export function CardEditor({ origin, site, id, locked, onUnauthorized }: { origi
               {key === 'slug' && <p id="slug-help" className="field-hint">Lowercase letters, numbers and single hyphens. Availability is checked when saving.<br /><span className="editor-url">{site}/c/{draft.slug || 'your-name'}</span></p>}
               {fields[key] && <p className="field-error" id={`${key}-error`}>{fields[key].join(' ')}</p>}
             </div>)}</div>
-            {publiclyPublished && draft.slug !== saved.slug && <p className="editor-notice">Changing this slug replaces your published URL. Existing links and QR codes will stop working.</p>}
+            {mayHavePublicUrl && draft.slug !== saved.slug && <p className="editor-notice">Changing this slug can replace your published URL. Existing links and QR codes may stop working.</p>}
             <div className="editor-actions"><button className="button button-primary" type="submit" disabled={creationBlocked} aria-describedby={creationBlocked ? 'editor-feedback' : undefined}>{busy ? 'Please wait…' : card ? 'Save profile' : 'Create draft'}</button><span className="field-hint">{profileDirty ? 'Unsaved profile changes' : card ? 'Profile up to date' : 'Not created yet'}</span></div>
           </fieldset></form>
         </section>
-        <aside className="editor-section editor-publication" aria-label="Publication"><h2>{card?.effective_archived ? 'Archived' : publiclyPublished ? 'Published' : 'Unpublished'}</h2><p className="section-help">{card?.effective_archived ? 'This card is not public. You can still edit it and use the private preview.' : publiclyPublished ? 'Your saved card is publicly visible.' : 'Your card is private until you publish it.'}</p>
-          {card ? <>{!card.effective_archived && <><button className="button button-secondary" disabled={busy || locked} onClick={publication}>{card.is_published ? 'Unpublish card' : 'Publish card'}</button><p className="field-hint">Publication changes take effect immediately after confirmation.</p>
+        <aside className="editor-section editor-publication" aria-label="Publication"><h2>{card && statusCheck !== 'ready' ? 'Public status not confirmed' : card?.effective_archived ? 'Archived' : publiclyPublished ? 'Published' : 'Unpublished'}</h2>
+          {card && statusCheck === 'checking' && <p role="status">Checking public status…</p>}
+          {card && statusCheck === 'error' && <><p role="alert">{statusError}</p><button type="button" className="button button-secondary" disabled={busy || locked} onClick={() => { statusPending.current = true; resumeStatus.current?.(); }}>Retry public status</button></>}
+          {statusCheck === 'ready' && <p className="section-help">{card?.effective_archived ? 'This card is not public. You can still edit it and use the private preview.' : publiclyPublished ? 'Your saved card is publicly visible.' : 'Your card is private until you publish it.'}</p>}
+          {card ? <>{statusCheck === 'ready' && !card.effective_archived && <><button className="button button-secondary" disabled={busy || locked} onClick={publication}>{card.is_published ? 'Unpublish card' : 'Publish card'}</button><p className="field-hint">Publication changes take effect immediately after confirmation.</p>
             {(profileDirty || appearanceDirty) && <p className="field-hint">Save your profile and appearance separately to include their latest changes.</p>}
             {publiclyPublished && <a className="button button-secondary" href={`/c/${encodeURIComponent(card.slug)}`} target="_blank" rel="noopener noreferrer">View public card (new tab)</a>}</>}
             <hr /><button className="button button-secondary" disabled={busy || locked} onClick={remove}>Delete card</button></> : <p className="field-hint">Save your draft to enable links, images and publication.</p>}
@@ -149,8 +257,8 @@ export function CardEditor({ origin, site, id, locked, onUnauthorized }: { origi
           {entitlement.status === 'error' && <p role="status" className="field-hint">Card allowance is temporarily unavailable.</p>}
           <button className="button button-secondary" type="button" disabled={entitlement.status === 'loading'} onClick={refreshEntitlements}>{entitlement.status === 'loading' ? 'Checking allowance…' : 'Check card allowance again'}</button>
         </>}
-        {card && <><AppearanceEditor draft={appearance} saved={savedAppearance} onChange={setAppearance} onSave={saveAppearance} disabled={busy || locked} fields={fields} /><LinksEditor onChange={updateLinks} origin={origin} cardId={card.id} initial={card.links} confirm={confirm} onUnauthorized={onUnauthorized} markDirty={markDirty} disabled={busy || locked} />
-          <AssetsEditor onChange={updateAssets} origin={origin} cardId={card.id} initial={card.assets} markDirty={markDirty} confirm={confirm} onUnauthorized={onUnauthorized} disabled={busy || locked} /></>}
+        {card && <><AppearanceEditor draft={appearance} saved={savedAppearance} onChange={setAppearance} onSave={saveAppearance} disabled={busy || locked} fields={fields} /><LinksEditor onChange={updateLinks} origin={origin} cardId={card.id} initial={card.links} confirm={confirm} onUnauthorized={onUnauthorized} authority={authority} markDirty={markDirty} disabled={busy || locked} />
+          <AssetsEditor onChange={updateAssets} origin={origin} cardId={card.id} initial={card.assets} markDirty={markDirty} confirm={confirm} onUnauthorized={onUnauthorized} authority={authority} disabled={busy || locked} /></>}
         </div>{card && <CardPreview card={card} draft={draft} appearance={appearance} dirty={profileDirty || appearanceDirty} origin={origin} assetVersion={assetVersion} onUnauthorized={onUnauthorized} />}</div>
       </>}
     </main><footer className="account-footer">A simple way to stay connected.</footer>{modal}

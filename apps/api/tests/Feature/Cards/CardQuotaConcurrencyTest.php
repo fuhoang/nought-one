@@ -7,6 +7,7 @@ use App\Models\Card;
 use App\Models\User;
 use App\Services\CardAvailability;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -545,6 +546,30 @@ class CardQuotaConcurrencyTest extends TestCase
 
         $this->assertSame(404, $this->finishRequest($event)['status']);
         $this->assertSame(0, $card->events()->count());
+    }
+
+    public function test_filtered_listing_keeps_one_snapshot_when_an_archive_commits_during_the_read(): void
+    {
+        $owner = User::factory()->create();
+        $card = Card::factory()->for($owner)->published()->create();
+        $changed = false;
+        DB::listen(function (QueryExecuted $query) use ($owner, $card, &$changed): void {
+            if ($changed || ! str_contains($query->sql, 'as "page_cards"')) {
+                return;
+            }
+            $changed = true;
+            $worker = $this->startRequest($owner, $card->id, 'archive-api');
+            $this->assertSame(200, $this->finishRequest($worker)['status']);
+        });
+
+        $this->actingAs($owner)->getJson('/api/v1/cards?archive_state=active')->assertOk()
+            ->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.id', $card->id)
+            ->assertJsonPath('data.0.effective_archived', false)->assertJsonPath('data.0.archived_at', null);
+        $this->assertTrue($changed);
+        $this->getJson('/api/v1/cards?archive_state=active')->assertOk()
+            ->assertJsonPath('meta.total', 0)->assertJsonCount(0, 'data');
+        $this->getJson('/api/v1/cards?archive_state=archived')->assertOk()
+            ->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.effective_archived', true);
     }
 
     private function grantCoverage(User $user): AccountEntitlement

@@ -913,3 +913,63 @@ and `CardQuotaConcurrencyTest` suites, then the full Laravel suite on
 disposable PostgreSQL as described in [CI](ci.md). Exercise both enforcement
 modes and use the existing local browser harness for public availability
 regression. These checks do not constitute live CDN or Wallet verification.
+
+### Dashboard archive management
+
+The authenticated `GET /api/v1/cards` list accepts an optional
+`archive_state=all|active|archived` query parameter. Omitted and explicit
+`all` return the same inventory; unsupported, empty, and array values return
+HTTP 422. All responses use private, no-store caching. Results remain
+ordered newest first, with descending UUID for ties, 15 per page. Pagination
+totals and links belong to the selected filter; explicit filters are retained
+in the links.
+
+Active means effectively non-archived, including drafts. Archived includes
+both persisted archives and cards excluded by effective retention, even if
+`archived_at` is null. Publication intent (`is_published`) alone does not
+establish public availability. Filtering, the filtered count, and the card
+annotations come from one read-only PostgreSQL statement. It uses the
+existing ranked candidates and reads only a bounded page per possible
+configured allowance. The existing entitlement resolver selects the result
+at one UTC instant using coverage from that statement. No row lock or
+archive reconciliation is performed by the list. Separate page requests
+can observe concurrent changes.
+
+The dashboard starts at All, with Active and Archived filters and authoritative
+account counts. Archive requires confirmation and preserves content, private
+editing, analytics, publication intent and retention preferences. Every restore
+requires confirmation, including drafts. A restored card may become publicly
+available if published when the operation is processed; otherwise it remains
+a draft. The separate permanent Delete action stays in the editor.
+
+Swap selects one outgoing card from the server-paginated Active list and
+requires confirmation of both cards, including the same conditional public
+availability of the incoming card. Restore and swap preserve the publication
+setting at execution time; neither request asserts a publication precondition.
+The dashboard sends a single atomic
+swap request, never an archive-then-restore sequence. At the enforced
+active allowance, a swap is available instead of restore; above the
+allowance during transition, neither adds an exception for capacity. With
+enforcement off, commercial limits are hidden and voluntary archive
+management remains available. Archived cards still count toward total
+creation capacity; an active slot is not a creation slot.
+
+The dashboard applies confirmed mutation resources together and refreshes
+the list and entitlement data. A failed refresh does not reverse a
+confirmed result. When a response is lost or the cards have changed,
+refresh before asking the customer to confirm another action. Automatic
+replay is not used for an uncertain write. Status revalidation on editor
+resume refreshes only the archive and publication flags; it leaves the
+profile, appearance, links, assets and dirty state untouched. Resume events
+are coalesced and deferred during an in-flight editor save or status read.
+Pending work is cleared when the editor leaves its card or loses its session.
+This does not poll or require additional infrastructure. A failed
+editor status check hides public controls until verified without discarding
+unsaved work. A card can still change between a UI check and a confirmed
+mutation; the API remains authoritative.
+
+Verify the focused `CardArchiveListTest`, the PostgreSQL concurrency suite,
+and the complete Laravel and container/browser regressions. Run
+`tests/archive-management.spec.ts` in both the default-off browser harness
+and an isolated enforcement-on host run. Do not use these checks as
+evidence of live CDN or physical Wallet behaviour.

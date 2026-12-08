@@ -300,3 +300,248 @@ test('initial session checks show loading without recovery controls', async ({ p
     await page.unroute('**/api/v1/me');
   }
 });
+
+test('obsolete save response cannot lock a reauthenticated editor', async ({ page, context, session }) => {
+  await edit(page, session);
+  const bio = page.getByLabel('Bio', { exact: true });
+  const dark = page.getByRole('radio', { name: 'Dark', exact: true });
+  await bio.fill('Keep this profile draft across sessions');
+  await dark.check();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const path = `**/api/v1/cards/${session.card.id}`;
+  let held = false;
+  await page.route(path, async route => {
+    if (held || route.request().method() !== 'PATCH') return route.continue();
+    held = true;
+    entered.resolve();
+    await release.promise;
+    await route.fulfill({ status: 401, json: { message: 'Obsolete session response' } }).catch(() => {});
+  });
+  try {
+    await page.getByRole('button', { name: 'Save profile', exact: true }).click();
+    await entered.promise;
+    await page.request.get('http://localhost:8011/sanctum/csrf-cookie');
+    const token = (await context.cookies()).find(cookie => cookie.name === 'XSRF-TOKEN')!.value;
+    const logout = await page.request.post('http://localhost:8011/logout', { headers: { Accept: 'application/json', Origin: 'http://localhost:3011', 'X-XSRF-TOKEN': decodeURIComponent(token) } });
+    expect(logout.ok()).toBe(true);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(page.getByRole('heading', { name: 'Resume editing.' })).toBeVisible();
+
+    const signin = await context.newPage();
+    await signIn(signin, session);
+    await expect(bio).toBeVisible(); // No manual session check: the login broadcast must unlock this tab.
+    await expect(bio).toHaveValue('Keep this profile draft across sessions');
+    await expect(dark).toBeChecked();
+    const response = page.waitForResponse(result => result.url().endsWith(`/api/v1/cards/${session.card.id}`) && result.request().method() === 'PATCH' && result.status() === 401);
+    release.resolve();
+    await (await response).finished();
+    await page.bringToFront();
+    await expect(page.getByRole('button', { name: 'Save profile', exact: true })).toBeEnabled({ timeout: 2500 });
+    await expect(page.getByRole('heading', { name: 'Resume editing.' })).toHaveCount(0);
+    await expect(page.getByText('Your session has ended. Please sign in again.')).toHaveCount(0);
+    await expect(bio).toHaveValue('Keep this profile draft across sessions');
+    await expect(dark).toBeChecked();
+    await page.getByRole('button', { name: 'Save profile', exact: true }).click();
+    await expect(page.getByText('Profile saved.', { exact: true })).toBeVisible();
+    await signin.close();
+  } finally {
+    release.resolve();
+  }
+});
+
+async function renewEditorSession(page: Page, session: Session) {
+  await page.request.get('http://localhost:8011/sanctum/csrf-cookie');
+  const token = (await page.context().cookies()).find(cookie => cookie.name === 'XSRF-TOKEN')!.value;
+  const logout = await page.request.post('http://localhost:8011/logout', { headers: { Accept: 'application/json', Origin: 'http://localhost:3011', 'X-XSRF-TOKEN': decodeURIComponent(token) } });
+  expect(logout.ok()).toBe(true);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByRole('heading', { name: 'Resume editing.' })).toBeVisible();
+  const signin = await page.context().newPage();
+  await signIn(signin, session);
+  await expect(page.getByRole('heading', { name: 'Resume editing.' })).toHaveCount(0);
+  return signin;
+}
+
+async function holdMutation(page: Page, path: string, method: string) {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<{ status: number; json?: object }>();
+  let count = 0;
+  await page.route(path, async route => {
+    if (route.request().method() !== method || ++count !== 1) return route.continue();
+    entered.resolve();
+    await route.fulfill(await release.promise).catch(() => {});
+  });
+  return {
+    entered: entered.promise,
+    count: () => count,
+    async reply(status: number, json?: object) {
+      const response = page.waitForResponse(result => result.request().method() === method && result.status() === status && result.url().endsWith(path.slice(2)));
+      release.resolve({ status, json });
+      await (await response).finished();
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    },
+  };
+}
+
+for (const staleStatus of [200, 419, 422]) {
+  test(`a stale ${staleStatus} does not affect a newer profile save`, async ({ page, session }) => {
+    await edit(page, session);
+    const bio = page.getByLabel('Bio', { exact: true });
+    await bio.fill('Earlier profile draft');
+    const resource = `**/api/v1/cards/${session.card.id}`;
+    const old = await holdMutation(page, resource, 'PATCH');
+    await page.getByRole('button', { name: 'Save profile', exact: true }).click();
+    await old.entered;
+    const signin = await renewEditorSession(page, session);
+    await page.bringToFront();
+    await bio.fill('Newer profile draft');
+    const newEntered = Promise.withResolvers<void>();
+    const newRelease = Promise.withResolvers<void>();
+    let dispatched = 0;
+    // The held handler already owns the old response; this handler holds the new write.
+    await page.route(resource, async route => {
+      if (route.request().method() !== 'PATCH') return route.fallback();
+      if (++dispatched !== 1) return route.fallback();
+      newEntered.resolve();
+      await newRelease.promise;
+      await route.fallback();
+    });
+    await page.getByRole('button', { name: 'Save profile', exact: true }).click();
+    await newEntered.promise;
+    try {
+      await old.reply(staleStatus, {
+        data: { ...await getCard(session), bio: 'Obsolete server response' },
+        errors: { bio: ['Obsolete validation.'] },
+      });
+      await expect(page.getByRole('button', { name: 'Please wait…' })).toBeDisabled();
+      await expect(bio).toHaveValue('Newer profile draft');
+      await expect(page.getByText('Obsolete validation.')).toHaveCount(0);
+      expect(dispatched).toBe(1);
+    } finally {
+      newRelease.resolve();
+    }
+    await expect(page.getByText('Profile saved.', { exact: true })).toBeVisible();
+    expect(old.count()).toBe(2);
+    expect((await getCard(session)).bio).toBe('Newer profile draft');
+    await signin.close();
+  });
+}
+
+test('reauthentication cancels an outstanding card deletion confirmation', async ({ page, session }) => {
+  await edit(page, session);
+  const held = await holdMutation(page, `**/api/v1/cards/${session.card.id}`, 'DELETE');
+  await page.getByRole('button', { name: 'Delete card', exact: true }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  const signin = await renewEditorSession(page, session);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Delete card', exact: true })).toBeEnabled();
+  expect(held.count()).toBe(0);
+  expect((await getCard(session)).id).toBe(session.card.id);
+  await signin.close();
+});
+
+for (const kind of ['link', 'asset'] as const) {
+  test(`an obsolete ${kind} response does not update or lock the recovered editor`, async ({ page, session }) => {
+    await edit(page, session);
+    const held = await holdMutation(page, `**/api/v1/cards/${session.card.id}/${kind}s`, 'POST');
+    if (kind === 'link') {
+      await page.getByLabel('Label', { exact: true }).fill('Draft link');
+      await page.getByLabel('URL', { exact: true }).fill('https://example.com/draft');
+      await page.getByRole('button', { name: 'Add link' }).click();
+    } else {
+      await page.locator('#upload-avatar').setInputFiles({ name: 'avatar.png', mimeType: 'image/png', buffer: png('light') });
+    }
+    await held.entered;
+    const signin = await renewEditorSession(page, session);
+    await page.bringToFront();
+    await held.reply(kind === 'link' ? 201 : 401, { data: { id: randomUUID(), type: 'website', label: 'Obsolete link', url: 'https://example.com/old' } });
+    await expect(page.getByRole('heading', { name: 'Resume editing.' })).toHaveCount(0);
+    if (kind === 'link') {
+      await expect(page.getByLabel('Label', { exact: true })).toHaveValue('Draft link');
+      await expect(page.getByText('Link added.')).toHaveCount(0);
+    } else {
+      await expect(page.getByText('Your existing image has not been removed by the editor.')).toHaveCount(0);
+      await expect(page.getByRole('button', { name: /Retry avatar upload/ })).toHaveCount(0);
+    }
+    await signin.close();
+  });
+}
+
+for (const mode of ['creation', 'deletion'] as const) {
+  test(`obsolete card ${mode} success does not navigate`, async ({ page, session }) => {
+    if (mode === 'creation') {
+      await signIn(page, session);
+      await page.getByRole('link', { name: 'Create card', exact: true }).click();
+      await page.getByLabel('Display name').fill('Unsent creation draft');
+      await page.getByLabel('Public URL slug').fill(`draft-${randomUUID()}`);
+    } else {
+      await edit(page, session);
+    }
+    const held = await holdMutation(page, mode === 'creation' ? '**/api/v1/cards' : `**/api/v1/cards/${session.card.id}`, mode === 'creation' ? 'POST' : 'DELETE');
+    const originalURL = page.url();
+    if (mode === 'creation') await page.getByRole('button', { name: 'Create draft', exact: true }).click();
+    else {
+      await page.getByRole('button', { name: 'Delete card', exact: true }).click();
+      await approve(page, 'Delete card');
+    }
+    await held.entered;
+    const signin = await renewEditorSession(page, session);
+    await page.bringToFront();
+    await held.reply(mode === 'creation' ? 201 : 204, mode === 'creation' ? { data: await getCard(session) } : undefined);
+    await expect(page).toHaveURL(originalURL);
+    await expect(page.getByLabel('Display name')).toHaveValue(mode === 'creation' ? 'Unsent creation draft' : session.card.display_name);
+    await signin.close();
+  });
+}
+
+test('a real client router transition isolates a pending write from the next card', async ({ page, session }) => {
+  const response = await session.mutate('POST', '/api/v1/cards', { slug: `next-${randomUUID()}`, display_name: 'Other editor card', is_published: false, template_key: 'minimal' });
+  expect(response.ok()).toBe(true);
+  const { data: next } = await response.json();
+  await edit(page, session);
+  const held = await holdMutation(page, `**/api/v1/cards/${session.card.id}`, 'PATCH');
+  await page.getByRole('button', { name: 'Save profile', exact: true }).click();
+  await held.entered;
+  await page.evaluate(id => {
+    const app = window as Window & { next?: { router: { push: (path: string) => void } }; editorDocumentMarker?: string };
+    if (!app.next?.router) throw new Error('Next client router is unavailable');
+    app.editorDocumentMarker = 'same document';
+    app.next.router.push(`/dashboard/cards/${id}/edit`);
+  }, next.id);
+  await expect(page.getByLabel('Display name')).toHaveValue('Other editor card');
+  expect(await page.evaluate(() => (window as Window & { editorDocumentMarker?: string }).editorDocumentMarker)).toBe('same document');
+  await held.reply(401, {});
+  await expect(page.getByLabel('Display name')).toHaveValue('Other editor card');
+  await expect(page.getByRole('heading', { name: 'Resume editing.' })).toHaveCount(0);
+});
+
+test('a late unauthorized response cannot lock the replacement account', async ({ page, context, session }) => {
+  await edit(page, session);
+  const bio = page.getByLabel('Bio', { exact: true });
+  await bio.fill('Draft belonging only to the first owner');
+  const held = await holdMutation(page, `**/api/v1/cards/${session.card.id}`, 'PATCH');
+  await page.getByRole('button', { name: 'Save profile', exact: true }).click();
+  await held.entered;
+  await page.request.get('http://localhost:8011/sanctum/csrf-cookie');
+  const token = (await context.cookies()).find(cookie => cookie.name === 'XSRF-TOKEN')!.value;
+  expect((await page.request.post('http://localhost:8011/logout', { headers: { Accept: 'application/json', Origin: 'http://localhost:3011', 'X-XSRF-TOKEN': decodeURIComponent(token) } })).ok()).toBe(true);
+  const other = await context.newPage();
+  try {
+    await other.goto('/register');
+    await other.getByLabel('Name', { exact: true }).fill('Replacement owner');
+    await other.getByLabel('Email', { exact: true }).fill(`${randomUUID()}@example.com`);
+    await other.getByLabel('Password', { exact: true }).fill('OtherOwner123!');
+    await other.getByLabel('Confirm password', { exact: true }).fill('OtherOwner123!');
+    await other.getByRole('button', { name: 'Create account', exact: true }).click();
+    await expect(other).toHaveURL(/\/dashboard$/);
+    await expect(page.getByRole('heading', { name: 'Card unavailable' })).toBeVisible();
+    await page.bringToFront();
+    await held.reply(401, {});
+    await expect(page.getByRole('heading', { name: 'Card unavailable' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Resume editing.' })).toHaveCount(0);
+    await expect(bio).toHaveCount(0);
+  } finally {
+    await other.close();
+  }
+});

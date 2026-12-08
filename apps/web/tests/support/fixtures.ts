@@ -22,7 +22,7 @@ export function setFixtureArchive(card: CardFixture, archive: boolean): void {
   `, archive ? 'archive' : 'restore');
 }
 
-export function setFixtureCoverage(card: CardFixture, coverage: 'pro' | 'expired'): void {
+export function setFixtureCoverage(card: CardFixture, coverage: 'pro' | 'expired' | 'transition'): void {
   runCardFixture(card, String.raw`
     $connection->transaction(function () use ($card, $argv) {
         $owner = $card->user()->lockForUpdate()->firstOrFail();
@@ -31,6 +31,8 @@ export function setFixtureCoverage(card: CardFixture, coverage: 'pro' | 'expired
         $owner->accountEntitlement()->save($entitlement->forceFill([
             'coverage_starts_at' => $now->subWeek(),
             'paid_through_at' => $argv[3] === 'pro' ? $now->addWeek() : $now->subSecond(),
+            'transition_starts_at' => $argv[3] === 'transition' ? $now->subDay() : null,
+            'transition_expires_at' => $argv[3] === 'transition' ? $now->addDays(29) : null,
         ]));
     });
   `, coverage);

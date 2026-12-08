@@ -14,6 +14,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\JoinClause;
 use Illuminate\Http\Exceptions\HttpResponseException;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use stdClass;
@@ -109,6 +110,64 @@ final class CardAvailability
             $card->effective_archived = $card->archived_at !== null
                 || ($retained !== null && ! in_array($card->id, $retained, true));
         }
+    }
+
+    /** @return LengthAwarePaginator<int, Card> */
+    public function ownerCardPage(User $owner, string $state, int $page, CarbonImmutable $at): LengthAwarePaginator
+    {
+        $connection = $owner->getConnection();
+        $enforced = $this->entitlements->enforcementEnabled();
+        $allowances = $enforced ? array_unique(array_column(config('entitlements.plans'), 'non_archived_limit')) : [];
+        $policies = $connection->query()->selectRaw('null::integer as allowance');
+        foreach ($allowances as $allowance) {
+            $policies->unionAll($connection->query()->selectRaw('?::integer', [$allowance]));
+        }
+
+        // Read coverage and one bounded page per possible allowance in one MVCC
+        // snapshot. The existing PHP resolver selects the authoritative result.
+        $candidates = $this->snapshotCandidates($connection, 'users.id');
+        $retention = $enforced
+            ? $connection->query()->selectRaw('ARRAY('.$candidates->toSql().') as ids', $candidates->getBindings())
+            : $connection->query()->selectRaw('ARRAY[]::uuid[] as ids');
+        $classified = $connection->table('cards')->whereColumn('cards.user_id', 'users.id')
+            ->select('cards.*')
+            ->selectRaw('(cards.archived_at is not null or (policy.allowance is not null
+                and not (cards.id = any(retention.ids[1:policy.allowance])))) as effective_archived');
+        $matches = $connection->query()->fromSub($classified, 'classified');
+        if ($state !== 'all') {
+            $matches->where('effective_archived', $state === 'archived');
+        }
+        $rows = (clone $matches)->orderByDesc('created_at')->orderByDesc('id')->forPage($page, 15);
+        $result = $connection->query()
+            ->selectSub((clone $matches)->selectRaw('count(*)'), 'total')
+            ->selectSub($connection->query()->fromSub($rows, 'page_cards')
+                ->selectRaw('json_agg(page_cards order by created_at desc, id desc)'), 'cards');
+        $snapshots = $owner->newQuery()->whereKey($owner->id)->toBase()
+            ->leftJoin('account_entitlements as coverage', 'coverage.user_id', '=', 'users.id')
+            ->joinLateral($retention, 'retention')
+            ->crossJoinSub($policies, 'policy')
+            ->joinLateral($result, 'result')
+            ->select('policy.allowance', 'result.total', 'result.cards')
+            ->selectRaw('row_to_json(coverage) as coverage_snapshot')
+            ->get();
+
+        if ($snapshots->isEmpty()) {
+            throw (new ModelNotFoundException)->setModel(User::class);
+        }
+        $coverage = $this->snapshotCoverage($snapshots->first()->coverage_snapshot);
+        $allowance = $this->commercialLimit($coverage, $at);
+        $snapshot = $snapshots->firstWhere('allowance', '===', $allowance);
+        $attributes = json_decode($snapshot->cards ?? '[]', true, flags: JSON_THROW_ON_ERROR);
+        foreach ($attributes as &$card) {
+            // JSON aggregation decodes the JSONB value; Eloquent's cast expects raw JSON.
+            $card['theme_settings'] = $card['theme_settings'] === null ? null : json_encode($card['theme_settings'], JSON_THROW_ON_ERROR);
+        }
+        unset($card);
+        $cards = $owner->cards()->getRelated()->hydrate($attributes);
+
+        return new LengthAwarePaginator($cards, (int) $snapshot->total, 15, $page, [
+            'path' => LengthAwarePaginator::resolveCurrentPath(),
+        ]);
     }
 
     public function reconcile(User $owner): int
