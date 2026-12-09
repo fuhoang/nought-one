@@ -417,9 +417,20 @@ class CardQuotaConcurrencyTest extends TestCase
         $expiry = CarbonImmutable::now('UTC')->addSeconds(12);
         $coverage = match ($window) {
             'transition' => ['transition_starts_at' => $expiry->subDays(30), 'transition_expires_at' => $expiry],
+            'grace' => [
+                'coverage_starts_at' => $expiry->subDays(8),
+                'paid_through_at' => $expiry->subDays(7),
+                'failed_renewal_at' => $expiry->subDays(7),
+                'grace_until_at' => $expiry,
+            ],
             default => ['coverage_starts_at' => $expiry->subDay(), 'paid_through_at' => $expiry],
         };
         $owner->accountEntitlement()->save((new AccountEntitlement)->forceFill($coverage));
+        $originalCard = $card->fresh()->getRawOriginal();
+        if ($window === 'grace') {
+            config(['entitlements.enforcement_enabled' => true]);
+            $this->assertTrue(app(CardAvailability::class)->retentionSelections($owner, CarbonImmutable::now('UTC'))['can_update']);
+        }
 
         $this->lockOwner($owner);
         $retention = $this->startRequest($owner, $card->id, 'retention-api');
@@ -429,17 +440,61 @@ class CardQuotaConcurrencyTest extends TestCase
         while (CarbonImmutable::now('UTC') < $expiry) {
             usleep(20_000);
         }
+        $this->assertGreaterThanOrEqual($expiry, CarbonImmutable::now('UTC'));
         DB::commit();
 
         $result = $this->finishRequest($retention);
         $this->assertSame(403, $result['status']);
         $this->assertSame('retention_selection_unavailable', $result['body']['code']);
         $this->assertDatabaseMissing('card_retention_selections', ['user_id' => $owner->id]);
+        $this->assertSame($originalCard, $card->fresh()->getRawOriginal());
     }
 
     public static function expiryWindows(): array
     {
-        return [['paid'], ['transition']];
+        return [['paid'], ['transition'], 'failed-renewal grace' => ['grace']];
+    }
+
+    public function test_retention_replacement_serializes_with_reconciliation_without_blocking_another_owner(): void
+    {
+        $owner = User::factory()->create();
+        $independentOwner = User::factory()->create();
+        $this->grantCoverage($owner);
+        $this->grantCoverage($independentOwner);
+        $published = Card::factory()->for($owner)->published()->count(9)->create();
+        $preferredDraft = Card::factory()->for($owner)->create(['is_published' => false]);
+        $excessDraft = Card::factory()->for($owner)->create(['is_published' => false, 'created_at' => now()->subDay()]);
+        $independentCard = Card::factory()->for($independentOwner)->create();
+        $independentOriginal = $independentCard->fresh()->getRawOriginal();
+        $replacementCard = $published->first();
+        DB::table('card_retention_selections')->insert(['user_id' => $owner->id, 'card_id' => $preferredDraft->id, 'slot' => 1]);
+
+        $this->lockOwner($owner);
+        $retention = $this->startRequest($owner, $replacementCard->id, 'retention-api', $preferredDraft->id);
+        $reconciliation = $this->startRequest($owner, $excessDraft->id, 'reconcile');
+        $this->waitForOwnerLock($retention);
+        $this->waitForOwnerLock($reconciliation);
+
+        $independent = $this->finishRequest($this->startRequest($independentOwner, $independentCard->id, 'retention-api'));
+        $this->assertSame(200, $independent['status']);
+        $this->assertSame([['slot' => 1, 'card_id' => $independentCard->id, 'eligible' => true]], $independent['body']['data']['selections']);
+        $this->assertSame([1 => $independentCard->id], DB::table('card_retention_selections')->where('user_id', $independentOwner->id)->pluck('card_id', 'slot')->all());
+        DB::commit();
+
+        $replaced = $this->finishRequest($retention);
+        $reconciled = $this->finishRequest($reconciliation);
+        $this->assertSame(200, $replaced['status']);
+        $this->assertSame([['slot' => 1, 'card_id' => $replacementCard->id, 'eligible' => true]], $replaced['body']['data']['selections']);
+        $this->assertSame(200, $reconciled['status']);
+        // The first writer archives the excess draft using the old preference; the second has no excess left.
+        $this->assertContains($reconciled['body']['archived'], [0, 1]);
+        $this->assertSame([1 => $replacementCard->id], DB::table('card_retention_selections')->where('user_id', $owner->id)->pluck('card_id', 'slot')->all());
+        $this->assertSame([1 => $independentCard->id], DB::table('card_retention_selections')->where('user_id', $independentOwner->id)->pluck('card_id', 'slot')->all());
+        $this->assertEqualsCanonicalizing([...$published->modelKeys(), $preferredDraft->id], $owner->cards()->whereNull('archived_at')->pluck('id')->all());
+        $this->assertSame([$excessDraft->id], $owner->cards()->whereNotNull('archived_at')->pluck('id')->all());
+        $this->assertEqualsCanonicalizing($published->modelKeys(), $owner->cards()->where('is_published', true)->pluck('id')->all());
+        $this->assertSame(1, $independentOwner->cards()->count());
+        $this->assertSame($independentOriginal, $independentCard->fresh()->getRawOriginal());
     }
 
     public function test_waiting_swap_and_retention_see_trusted_coverage_change(): void
