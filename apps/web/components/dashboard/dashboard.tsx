@@ -10,6 +10,9 @@ import { cardQuotaMessage, useEntitlements } from '@/lib/entitlements';
 import { AppleWalletAction } from './apple-wallet-action';
 import { SwapCardDialog } from './swap-card-dialog';
 import { useConfirmation } from '@/components/editor/confirm-dialog';
+import { RetentionEntry } from '@/components/retention/retention-entry';
+import { TransitionSummary } from '@/components/retention/transition-summary';
+import { atTransitionExpiry } from '@/lib/transition-expiry';
 
 const filters: { value: CardArchiveFilter; label: string }[] = [
   { value: 'all', label: 'All' }, { value: 'active', label: 'Active' }, { value: 'archived', label: 'Archived' },
@@ -54,6 +57,15 @@ function CardDashboard({ origin, user, recheck, walletBadge }: { origin: string;
   const [appleWallet, setAppleWallet] = useState(false);
   const { state: entitlement, refresh: refreshEntitlements } = useEntitlements(origin, recheck);
   const account = entitlement.status === 'ready' ? entitlement.data : null;
+  const checkedExpiry = useRef<string | null>(null);
+  const transitionExpiry = account?.enforcement_enabled && account.transition.status === 'active' ? account.transition.expires_at : null;
+  useEffect(() => {
+    if (!transitionExpiry || checkedExpiry.current === transitionExpiry) return;
+    return atTransitionExpiry(Date.parse(transitionExpiry), () => {
+      checkedExpiry.current = transitionExpiry;
+      refreshEntitlements();
+    });
+  }, [transitionExpiry, refreshEntitlements]);
   const creationBlocked = account?.cards.can_create === false;
   const aboveAllowance = !!account?.enforcement_enabled && account.cards.non_archived > account.cards.non_archived_limit;
   const restoreFull = !!account?.enforcement_enabled && account.cards.non_archived >= account.cards.non_archived_limit;
@@ -235,8 +247,7 @@ function CardDashboard({ origin, user, recheck, walletBadge }: { origin: string;
     <main id="dashboard-main" className="dashboard-main">
       <div className="dashboard-heading">
         <div><p className="eyebrow">YOUR NOUGHT.ONE</p><h1 ref={listHeading} tabIndex={-1}>Your cards.</h1><p>Your introductions, all in one place.</p>
-          {account?.enforcement_enabled && <p>{account.plan === 'pro' ? 'Pro' : 'Free'} plan · {account.cards.total} of {account.cards.creation_limit} total cards · {account.cards.non_archived} non-archived · {account.cards.archived} archived</p>}
-          {account?.enforcement_enabled && account.transition.status === 'active' && account.transition.expires_at && <p>Transition ends {new Date(account.transition.expires_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' })} UTC.</p>}
+          {account?.enforcement_enabled && <TransitionSummary account={account} />}
           {account?.enforcement_enabled && <p id="active-card-allowance" className="field-hint">
             {aboveAllowance ? 'You’re above your active-card allowance. Archive cards to reach it before swapping, or go below it to restore.'
               : restoreFull ? 'Your active-card allowance is full. Swap with an active card, or archive one first.'
@@ -248,6 +259,7 @@ function CardDashboard({ origin, user, recheck, walletBadge }: { origin: string;
           {account && !account.enforcement_enabled && <span className="dashboard-count">{account.cards.total} {account.cards.total === 1 ? 'card' : 'cards'}</span>}
         </div>
       </div>
+      {account?.enforcement_enabled && <RetentionEntry origin={origin} account={account} onExpired={recheck} />}
       {creationBlocked && <p id="card-quota-message" className="field-hint" role="status">{cardQuotaMessage}</p>}
       {entitlement.status === 'error' && <div className="form-feedback"><p role="status">Card allowance is temporarily unavailable. You can still archive and manage your cards.</p><button className="button button-secondary" onClick={refreshEntitlements}>Retry allowance check</button></div>}
       <VerificationNotice origin={origin} user={user} onExpired={recheck} />
