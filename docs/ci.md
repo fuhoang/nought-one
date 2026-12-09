@@ -177,3 +177,47 @@ See [the active protection rules](git-workflow.md#active-branch-protection).
 Staging web `/health` and API `/up` and `/ready` returned HTTP 200 during the
 original CI implementation verification. This is historical evidence, not ongoing
 uptime monitoring or confirmation of production readiness.
+
+### Phase 06 published validation baseline
+
+The published Slice 6 feature revision is
+`a6e89ecc77f5612e17d989c730b9f6a8f921c042`. The corresponding synthetic
+PR integration checkout was `daeeb0b248027babbdbc65ecb52b4bfeae9085f1`.
+All five automatically triggered workflows passed on the indicated revision.
+
+| Workflow | Checkout | Accepted hosted evidence |
+| --- | --- | --- |
+| [API push](https://github.com/fuhoang/nought-one/actions/runs/48399911454/job/148646446303) | Feature | PostgreSQL 17; 484 tests, 3,700 assertions |
+| [API PR](https://github.com/fuhoang/nought-one/actions/runs/48399928090/job/148646503577) | Synthetic merge | PostgreSQL 17; 484 tests, 3,700 assertions |
+| [Web push](https://github.com/fuhoang/nought-one/actions/runs/48399911467/job/148646447406) | Feature | Lint, TypeScript, production build |
+| [Web PR](https://github.com/fuhoang/nought-one/actions/runs/48399928399/job/148646505792) | Synthetic merge | Lint, TypeScript, production build |
+| [Container PR](https://github.com/fuhoang/nought-one/actions/runs/48399928101/job/148646504850) | Synthetic merge | Default-off browser: 178 passed, 86 expected skips; migrations, health, smoke, shutdown and cleanup passed |
+
+Accepted local PostgreSQL evidence is 484 tests and 3,701 assertions.
+The one-assertion difference is accepted uncertainty, not attributed to a
+particular test or worker order. Accepted local enforcement-enabled
+browser evidence is 138 passed and six expected skips; the hosted
+default-off run does not exercise those enforcement-enabled cases. Skips
+are configuration-specific, including existing provider/signing cases.
+[Manual image publication](https://github.com/fuhoang/nought-one/actions/runs/48399928101/job/148654817455)
+was skipped.
+
+The Slice 6 PostgreSQL cases cover failed-renewal grace expiry while a
+retention write waits for the owner lock, and retention replacement
+serialized with reconciliation while another owner completes an independent
+retention write. The first case uses one card and does not independently
+cover excess-archive rollback. The second accepts both allowed serial
+orders; the recorded runs do not establish that both orders occurred.
+The inherited lock observer does not identify the blocker PID, and the
+UTC deadline loop has no separate monotonic deadline. Assertions cover
+the relevant selection, archive, identity and publication invariants, not
+every unrelated column.
+
+These are historical Slice 6 results, not validation of any unpublished
+documentation candidate or staging deployment. After separately authorized
+documentation publication, verify the applicable hosted checks and their
+actual feature and synthetic integration checkouts. After any separately
+authorized merge, verify the actual `develop` integration checkout and CI
+and recheck live Railway Wait for CI. Do not infer effective branch
+protection from the historical record or dispatch manual image publication.
+See the [Phase 06 staging integration gate](deployment.md#phase-06-staging-integration--future-separately-authorized).

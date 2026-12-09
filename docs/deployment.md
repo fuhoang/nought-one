@@ -270,10 +270,11 @@ Before promoting a release:
    database restore drill. Bucket availability needs a separate controlled check;
    it is deliberately not queried on every HTTP readiness probe.
 
-Keep the previous web/backend digests. Roll back the affected component to its
-previous digest, then recheck the public and authenticated flows. Database schema
-must remain compatible; restore data only through an explicitly reviewed recovery
-procedure. Do not automatically reverse migrations when reverting a container.
+Keep the previous web/backend digests as recovery evidence, not as approval
+to redeploy them. For Phase 06, follow the [authoritative application
+rollback and recovery procedure](#rollback-and-recovery-decision-tree)
+and recheck public and authenticated flows after any authorized rollback.
+Do not automatically reverse migrations when reverting a container.
 
 ## AWS ECS/Fargate migration
 
@@ -562,7 +563,13 @@ UTC. A failed first payment cannot grant grace; an eligible failed renewal
 ends at the original paid boundary plus seven days (168 hours), never
 seven days from a retry. Suspension and revocation override paid access.
 Cancellation should stop future renewal without shortening the paid
-window; this release does not write Stripe cancellation state.
+window; this release does not write Stripe cancellation state. Failed renewal
+must be recorded at the paid-through instant and the grace deadline must
+match that instant plus seven days. The independent transition protects
+existing active cards during its inclusive-start, exclusive-end window, but
+does not grant Pro or extra creation, restore, or swap capacity. Effective Pro
+can continue after that transition ends. These are entitlement decisions,
+not live billing, payment recovery, customer notice, or transition activation.
 
 Future trusted billing writers must acquire the user row lock first,
 verify paid coverage and the renewal that failed, and preserve the original
@@ -574,7 +581,8 @@ before applying a downgrade and before overwriting the prior coverage record.
 ### Card archive foundation
 
 A card's nullable `archived_at` is separate from publication intent. No
-migration changes existing cards' publication or archives them. Archive and
+migration changes existing cards' publication or archives them. Downgrade
+does not delete cards, and reconciliation does not restore or publish them. Archive and
 restore operations keep slugs, links, assets and analytics. Archived cards
 still count towards the total creation limit. Explicit restoration uses
 the non-archived allowance; a swap moves one card in each direction
@@ -582,9 +590,11 @@ without changing the total or publishing either card.
 
 Retention selections have two ordered slots. PostgreSQL checks that each
 selected card belongs to the owner; deleting the card removes its slot.
-Already archived or missing choices are skipped. Reconciliation and the
-read-only availability service both fill remaining slots with published
-cards first, then by creation time and UUID ascending. A transition
+Already archived or missing choices are skipped. Reconciliation and read-only availability use eligible saved slots in
+ascending order, then published before unpublished cards, oldest creation
+time first, and ascending UUID as the final tie-break. Persisted archives
+are excluded from candidates. A preferred draft can outrank an unselected
+published card without becoming published. A transition
 preserves non-archived cards until its expiry without increasing the
 creation limit. No transition is activated by this change.
 
@@ -608,11 +618,12 @@ Apply the additive schema before starting the new API image. The old image
 does not depend on the new tables or nullable column. PostgreSQL can
 lock writes while adding the card constraints and indexes; check table
 size and rehearse migration timing before scheduling a live deployment.
-If application recovery is needed while enforcement is off, prefer
-restoring the previous tested image and leaving the additive schema in
-place. Disable writes and review
-state and exposure before any image rollback after activation: an older
-image does not honor archives or entitlements. Dropping the new schema
+For application recovery, use the [authoritative application rollback
+and recovery procedure](#rollback-and-recovery-decision-tree). Do not
+select an unspecified previous image. Any revision that does not honor
+persisted archives is unsafe regardless of commercial enforcement mode.
+Retain additive schema only when compatibility and integrity are verified.
+Dropping the new schema
 loses paid coverage, grace and notice history, retention choices and
 archive decisions. It is not the default production recovery strategy.
 For disposable schema rollback, remove retention selections before the
@@ -643,13 +654,13 @@ still identifies only the event type, not an individual link.
 
 | Entry point | Availability and cache contract |
 | --- | --- |
-| Laravel `GET/HEAD /api/v1/public/cards/{slug}` | Authorize current identity and availability before serializing; generic no-store 404 when unavailable. |
+| Laravel `GET/HEAD /api/v1/public/cards/{slug}` | Authorize current identity and availability before serializing; 200 or generic 404, both `private, no-store`. HEAD has no body. |
 | Laravel `GET/HEAD /api/v1/public/cards/{slug}/assets/{asset}` | Check availability and the card-scoped asset ID before opening storage; private, no-store streaming or 404. |
-| Laravel `POST /api/v1/public/cards/{slug}/events` | Existing origin, payload and throttle checks; availability before insert; valid submissions to unavailable cards return 404 with no event. |
+| Laravel `POST /api/v1/public/cards/{slug}/events` | Existing origin, payload and throttle checks; availability before insert. An accepted event returns 204 `no-store`; valid submissions to unavailable cards return 404 `private, no-store` with no event. |
 | Laravel `GET /api/v1/public/wallet/qr/{slug?}`, Next `/w/{token}` and `/c/{slug}?w=…` | Resolve an authenticated, identity-bound token and revalidate the UUID and slug at the destination. No-store redirect or card response; unavailable returns 404. |
 | Laravel `POST /api/v1/cards/{card}/wallet/apple` | Existing owner, session, CSRF and provider checks plus availability before building a pass. No-store; unavailable returns 404. |
 | Next `GET/HEAD /c/{slug}` and metadata | The proxy checks upstream before streaming and rewrites known 404s to the branded unavailable route. The dynamic render and metadata use a no-store fetch, deduplicated only within that render. Missing cards expose no profile metadata. Upstream failures show recovery UI rather than a false 404. |
-| Next `/c/{slug}/qr.png`, `/contact.vcf`, `/opengraph-image` under the card path | Each handler fetches current public state before generating output; no-store 404 for unavailability, 503 for upstream failure. |
+| Next GET `/c/{slug}/qr.png`, `/contact.vcf`, `/opengraph-image` under the card path | Each handler fetches current public state before generating output; 200 for available data, 404 for unavailability, 503 for upstream failure, with `private, no-store, max-age=0`. Do not infer the GET response body or route contract from a HEAD probe. |
 
 The ordinary Laravel read is authorized at its SQL snapshot, using a UTC
 evaluation time captured for that check. A request authorized just before
@@ -720,7 +731,8 @@ introduced.
 
 #### Staging database recovery gate
 
-Before merging a migration-bearing change into `develop`, verify the current
+Before any authorized staging integration that can deploy or admit writes,
+verify the current
 Railway source branches, Wait for CI, pre-deploy command and environment
 identity. The successful staging API and Web deployments inspected on
 6 December 2026 were from `develop`; production API, Web, worker and scheduler
@@ -737,18 +749,40 @@ positively identifying staging, run `pg_dump --format=custom --no-owner
 Stream the archive to a mode-0600 file in a private directory outside Git;
 record the tool exit code, UTC time, format, byte count and SHA-256. Never
 print, commit or upload the dump. Before an authorised merge that can trigger
-deployment, take a fresh staging-only backup and agree on protected storage
-and a deletion deadline. Take it as close to the merge as practical, allowing
-time to verify the checksum and restore. Account for subsequent writes before
-deploying; a logical restore does not recover writes after its snapshot.
+deployment, take a fresh staging-only backup. The backup must be at most
+**two hours old at integration start**, with a successful isolated restore
+rehearsal. Stop and renew the recovery point if it ages out or relevant source
+identity or schema conditions change. The previous Phase 05 backup was
+deleted and is unavailable.
+
+Use encrypted-at-rest storage outside Git, with directory mode 0700 and
+backup mode 0600. Positively identify the staging environment and private
+database using independent identifiers and exclude production. Record
+server/client versions, extensions, UTC snapshot/start/end times, exit
+status, size and SHA-256. Check the archive inventory with `pg_restore --list`
+and retain only sanitized evidence.
+
+The zero-loss recovery point objective is conditional on a verified freeze
+of all relevant writers, including background and operational writers. Track
+authorized staging fixture writes separately. If a full freeze is impossible,
+quantify and account for post-snapshot writes and obtain owner acceptance of
+the potential loss before restoration. The recovery time objective is two
+hours from the authorized recovery decision, subject to rehearsal, not an
+SLA. Keep the protected backup for at least seven days after independent
+staging acceptance; extend retention if acceptance is delayed or an incident
+remains open. Explicit owner authorization is required for deletion.
 
 Restore with `pg_restore --exit-on-error --single-transaction --no-owner
 --no-acl` into a disposable, matching-major PostgreSQL container with no
 published port and an internal Docker network. Verify the recorded SHA-256
 before restoring. Compare migration history,
-schema, key constraints and aggregate counts. Source queries outside the
+schema, key constraints, required indexes, approved integrity invariants
+and aggregate counts. Rehearse both the candidate and qualified rollback
+pair; record restore duration and disposable cleanup. Source queries outside the
 dump snapshot can differ if writes occur. Database backups include asset
-references, not the R2 objects. Use only local application credentials,
+references, not the R2 objects or later writes. Volume snapshots and PITR
+have different recovery boundaries; do not assume either is enabled or a
+substitute for an application-consistent restore. Use only local application credentials,
 an array mailer and no route to external services.
 
 On 6 December 2026 a staging PostgreSQL 18.6 archive restored successfully
@@ -763,8 +797,9 @@ backup and disposable database were deleted. Staging PITR remains disabled;
 external asset restoration and PITR were not tested. No hosted database
 migration was executed as part of the entitlement rehearsal.
 
-Default recovery while enforcement is off is to restore the previous
-application build and retain the additive schema. Do not drop entitlement
+Use the [authoritative application rollback and recovery
+procedure](#rollback-and-recovery-decision-tree) to qualify a compatible
+API/Web pair and retained schema. Do not drop entitlement
 tables or archive columns as a routine rollback. For production, separately
 verify a backup and isolated restoration, agree on recovery objectives and
 asset recovery, and rehearse with representative data volume. The staging
@@ -833,7 +868,8 @@ schema issue is separate from the verified browser-session flow.
 
 Use `PUT /api/v1/cards/{card}/archive` to archive an owned card and
 `DELETE /api/v1/cards/{card}/archive` to remove archive state, not the card.
-Both use the current Sanctum session and accept no state or capacity fields.
+Both use the current Sanctum session, stateful CSRF for browser writes,
+and accept no state or capacity fields.
 Both return HTTP 200 with the private card resource on success, including
 `archived_at`, `effective_archived`, and unchanged `is_published`.
 Repeated archives preserve the timestamp; restoring a card that is already
@@ -876,13 +912,17 @@ session, never from the payload.
   ineligible archived cards. It is available even with enforcement off.
 - `PUT /api/v1/me/retention-selections` accepts two required JSON lists,
   `expected_selections` and `selections`, of zero to two objects containing
-  integer `slot` (1 or 2) and UUID `card_id`. The desired list replaces the
+  integer `slot` (1 or 2) and UUID `card_id`. Duplicate slots and normalized
+card IDs are rejected within each list. The desired list replaces the
   entire saved set; an empty desired list clears it. UUID case and array order
   do not affect comparison. Success returns the same HTTP 200 shape as GET.
   Missing, foreign, or newly ineligible choices return the same 422 validation
   error. New or moved choices must be non-archived; an existing archived
   choice can stay in its original slot or be omitted. Slots are not compacted.
 
+Both UUIDs are normalized to lowercase before distinctness validation.
+Do not send sequential archive and restore requests: one half could commit
+without the other and admission rules would differ. Drafts are eligible.
 Swaps are uncapped with enforcement off. With enforcement on, a count-neutral
 exchange must leave the non-archived count at or below the plan allowance.
 An active transition protects existing cards but does not expand the allowance;
@@ -903,7 +943,9 @@ An intervening change that returns to exactly the same slot/card set cannot
 be detected by this comparison.
 
 Both writes reconcile pending archives under the same owner lock before
-applying requested changes. Reconciliation and all requested writes roll back
+validating and applying the requested changes. Due reconciliation uses the
+previously persisted preferences: a replacement cannot retroactively rescue
+a card excluded by the old ranking. Reconciliation and all requested writes roll back
 together on rejection or failure. Archiving keeps saved preferences;
 restoration can make them eligible again, and deletion cascades. Neither a
 swap nor a preference write rewrites the deterministic fallback order.
@@ -973,3 +1015,168 @@ and the complete Laravel and container/browser regressions. Run
 `tests/archive-management.spec.ts` in both the default-off browser harness
 and an isolated enforcement-on host run. Do not use these checks as
 evidence of live CDN or physical Wallet behaviour.
+
+Editor session authority is owner-scoped. An observed same-owner recovery
+preserves drafts; a different owner gets fresh private state. Obsolete results
+cannot unlock or update the replacement context. Operation ownership guards
+publication, profile, appearance, link and asset writes and deferred work,
+including initial CSRF and HTTP 419 retry dispatch. An unobserved same-owner
+session replacement is not always detectable; aborting client work cannot
+cancel or roll back an already-dispatched server mutation.
+
+### Retention management dashboard
+
+`/dashboard/retention` is linked from the dashboard when enforcement is on
+and current permission or saved selections warrant the entry. Off mode hides
+the entry and direct visits show a neutral unavailable state. When permission
+is absent but saved selections exist, they can be reviewed read-only.
+
+Two labeled slots preserve gaps. Users can select, remove, replace, clear,
+discard or explicitly Save; duplicate cards are not selectable. Candidates
+are server-paginated. Saved-card lookups supply display identity and
+eligibility; an archived or unavailable saved choice is not silently
+discarded or restored when supplementary lookup fails.
+
+The form keeps the acknowledged baseline, unsaved draft and latest server
+snapshot separate. Conflicts require explicit review; an ambiguous write
+is reconciled by a fresh read, not replayed. A confirmed success stays
+confirmed if supplementary refresh then fails. Observed same-owner auth
+recovery preserves the draft; different-owner replacement revokes old
+authority. Permission is revalidated on focus, visible resume, pageshow
+and due expiry. Superseded reads cannot grant permission. Failed refresh
+suspends saving until revalidation; retry is available. Capped timer
+wake-ups schedule the remaining interval rather than consuming a distant
+expiry. Client timing is advisory and cannot grant permission.
+
+Labeled priority controls, keyboard-operable candidates and live feedback
+support desktop and mobile use. Explicit exit/discard confirmation and
+document unload warning protect dirty state where supported; this is not
+a blanket guarantee for every browser/router navigation. There is no
+autosave, automatic replay, restoration or publication, or prediction of
+the future retained set.
+
+### Phase 06 staging integration — future, separately authorized
+
+The published application baseline includes Slices 2–6; the staging
+integration described here has not been performed. Keep commercial
+enforcement off, Checkout unavailable and the Wallet provider disabled.
+No production promotion is included. The four operational prerequisites
+remain **open**:
+
+| ID | Evidence required before integration |
+| --- | --- |
+| OP-7A-01 | An authorized repository administrator verifies effective develop/main protection, rulesets, required check identities, bypass and merge permissions. |
+| OP-7A-02 | The staging operator and database owner verify server identity/version, schema and migration ledger, and approve pending work. There are no new migrations in the Phase 06 branch delta, but the existing API pre-deploy command `/usr/local/bin/entrypoint.sh php artisan migrate --force --no-interaction` can apply pending existing migrations. |
+| OP-7A-03 | Release and backend owners identify the actual prior API/Web revisions and compatible artifacts, verify retained-schema compatibility, and rehearse archive-safe rollback. Pinned Phase 05 source is archive-aware at the public boundary; live rollback qualification is still outstanding. |
+| OP-7A-04 | Railway and Cloudflare operators attest to environment/service identity, deployed revisions, source branches, automatic deploy/Wait for CI, root/start/pre-deploy/health, database and volume isolation, private R2 bucket and credential scopes, cookie/CORS separation, effective runtime enforcement and Wallet state, DNS/proxy/cache/Worker behavior, and production isolation. Record sanitized evidence only. Historical mapping is not a live readback. |
+
+#### Rollback and recovery decision tree
+
+This is the authoritative Phase 06 application rollback procedure.
+Persisted archive protection is required whether commercial enforcement
+is on or off. A pre-Phase 05 or other revision that does not honor persisted
+archives is not safe merely because enforcement is off or the image was
+previously tested. Do not assume all historical revisions behave the same.
+
+Pinned Phase 05 develop
+[`54baedb6088cb3c8470ed266f8f000b990126569`](https://github.com/fuhoang/nought-one/blob/54baedb6088cb3c8470ed266f8f000b990126569/apps/api/app/Services/CardAvailability.php#L28-L38)
+requires publication and `archived_at IS NULL` in its shared public lookup
+before the enforcement-off branch. That proves archive awareness at that
+source boundary only, not live pairing, cache behavior or rollback approval.
+
+Before qualifying an actual rollback candidate, identify the deployed API
+and Web revisions and compatible artifacts, verify application and
+configuration compatibility against the retained schema and migration
+ledger, and rehearse recovery. Verify persisted archive protection,
+affected public resources and applicable Cloudflare behavior. OP-7A-03
+remains open. Neither `main` nor an unspecified previous image is approved.
+Prefer the verified compatible pair with additive schema retained only
+where compatibility and integrity are established.
+
+Application rollback does not reverse committed database writes. Keep
+configuration rollback, forward repair, database restoration and cache
+correction separate. Database restoration requires explicit owner
+authorization and a quantified recovery-point decision.
+
+| Trigger | Contain and classify | Recovery choice / release condition |
+|---|---|---|
+| Migration error or unexpected ledger | Stop new API rollout and writes as appropriate; capture sanitized errors, transaction/partial-commit state and ledger. | Keep prior healthy compatible pair if safe. Prefer approved forward repair for partial commits. No manual rerun, destructive down migration, or DB restore by default; restore only with separate owner authorization and data-loss decision. |
+| API or Web deployment failure | Record actual revisions and health; stop acceptance, isolate failing component. | Roll back the failing app only if the resulting pair is proved compatible; otherwise restore a known compatible pair. Recheck migration/schema, sessions and public boundaries. |
+| Mixed deployed revisions | Compare source/artifact identities; prevent customer-facing writes along incompatible paths. | Approved forward deployment of the matching component or compatible pair rollback. Do not infer success from two green health endpoints. |
+| Health or authentication failure | Check readiness versus boot, host mapping, cookies/CORS and session authority; no secret dumps. | Separately authorized configuration rollback if proven misconfiguration, or application rollback/forward repair if proven code issue. Restore only after cross-owner/session and CSRF checks pass. |
+| Card-management regression | Halt affected mutations, preserve state and collect fixture/API evidence. | Prefer bounded forward repair if rollback would remove essential controls or lose compatibility. Rollback does not undo accepted writes. |
+| Unexpected public availability | Treat as exposure: halt affected writes/traffic as separately authorized, distinguish origin from edge, preserve sanitized evidence. | Only archive-aware compatible application recovery; cache correction is its own authorization. Reverify all affected positive and negative routes before reopening. |
+| Unexpected enforcement | Stop activation-related tests and relevant writes; identify actual runtime flag and possibly affected rows. | Authorized configuration rollback to off; committed archives are not automatically restored. Require separate review for any repair or restore. |
+| Data-integrity discrepancy | Freeze writes, compare ledger/schema/invariants and account for post-snapshot writes. | Decide between forward repair and explicit owner-authorized database restoration after quantified impact. No restore or row edits by default. |
+| Cloudflare inconsistency | Compare equivalent fresh origin/edge requests and status/cache headers; stop public acceptance. | Separately authorize rules correction or purge only after root cause and scope are known. Do not use DB restore to fix cache. |
+| Incomplete fixture cleanup | Suspend acceptance; identify exact synthetic resources and unresolved references, no broad deletion. | Separately authorized scoped cleanup or forward repair, then verify no synthetic assets/accounts/events remain as agreed. Preserve evidence, never delete real data. |
+
+#### Controlled staging runbook
+
+Do not execute without the applicable approvals and prerequisites above.
+Stop on identity drift, unexpected migration, conflicting environment
+settings, missing recovery evidence, or a failed acceptance check.
+
+1. Verify the approved candidate, clean repository, and exact scoped documentation.
+2. Verify required hosted checks and effective branch protection.
+3. Verify live staging and production isolation, mapping and actual service settings.
+4. Confirm effective enforcement off, Checkout unavailable, and Wallet disabled.
+5. Establish a fresh protected staging backup and successful isolated restore.
+6. Verify migration ledger, pending work and archive-safe rollback readiness.
+7. Obtain separate owner authorization for PR readiness and merge.
+8. Integrate PR #41 into `develop` only.
+9. Verify actual integration commit, parents and tree against the approved result.
+10. Verify actual `develop` CI and Railway Wait for CI; do not substitute PR results.
+11. Verify the deployed API and Web revision pair independently.
+12. Verify migrations, ledger, API readiness and Web health.
+13. Run separately authorized staging regression cases with synthetic fixtures.
+14. Verify origin and applicable Cloudflare edge behavior without unapproved purges.
+15. Clean up only authorized, run-scoped synthetic fixtures and resources.
+16. Recheck data integrity, flags, revisions, isolation and production refs.
+17. Preserve sanitized evidence and stop for independent acceptance.
+
+#### Staging acceptance matrix
+
+All cases run with **shared staging enforcement off**. R = read-only
+inspection or a sessionless public probe; it does not mean no operational
+logging. S = business-data read with possible session persistence. A
+stateful Sanctum request can save session state even on GET; the repository
+defaults to a database session driver, but live staging storage is not
+verified. W = explicit synthetic business-data write, analytics event,
+authentication/session mutation, rejected-write probe or fixture cleanup.
+S and W require applicable staging authorization. F = authorized run-scoped fixture cleanup
+under ST-10a; include sessions, events, asset objects, mail side effects
+and test accounts in the fixture plan. Use approved disposable accounts
+only; never delete customer data or perform broad cleanup. Do not enable
+commercial enforcement to exercise negative capacity cases.
+
+The matrix contains **26 individual cases**. None has been executed.
+
+| ID | Preconditions and fixture | Exact operation → expected result | Required evidence | Mutation / cleanup | Failure class / mode |
+|---|---|---|---|---|---|
+| ST-01a | Approved revision, known staging services; no fixture | Compare deployed API/Web origin revisions and source roots with approved pairing; GET Web /health, API /up and /ready → expected revision and healthy | Sanitized service metadata and status/time | R / none | Deployment blocker / OFF |
+| ST-01b | Approved migration plan; authorized read-only metadata | Compare before/after migration ledgers and pre-deploy status → only approved existing schema work | Ledger names, version and sanitized exit status | R / none | Schema blocker / OFF |
+| ST-02a | Two synthetic owners, separate browser profiles | Sign in as each; attempt A-only list/detail and B substitution → private success only for owner; foreign/missing indistinguishable | Redacted status and test fixture labels | W sessions / sign out, F accounts | Security blocker / OFF |
+| ST-02b | Authenticated synthetic owner, test card | Submit stateful archive with missing CSRF, then current token; invalidate session and retry → rejection without token, authorized success, old session rejected | Status, unchanged pre-rejection state, post-action card annotation | W / restore then F | Security blocker / OFF |
+| ST-02c | Signed-in synthetic owner | Log out and call private card API with the former browser session → 401; no card or preference data | Redacted status and response shape | W session / F account | Security blocker / OFF |
+| ST-03a | Synthetic Free owner over ordinary capacity via authorized fixture | Inspect entitlements, create beyond Free commercial threshold and restore with enforcement disabled → no commercial cap, counts remain distinct | Effective flag assertion, statuses and total/active counts | W / F cards and account | Commercial/correctness blocker / OFF |
+| ST-03b | Synthetic owner; safe current session | Navigate dashboard and direct retention route; GET retention selections → entry hidden, GET succeeds, no editable controls | UI state, HTTP status and server permission | S business-data reads; possible session persistence / F | Commercial/correctness blocker / OFF |
+| ST-03c | Synthetic owner with an eligible owned card; authoritative saved-state baseline (empty if none) | With enforcement off, submit a valid replacement whose desired pairs differ from the baseline → 403 retention_selection_unavailable; GET shows exact same persisted pairs | Before/after canonical pairs and error code | W attempt/session / F | Permission or integrity blocker / OFF |
+| ST-04a | Published card and draft owned by A | Archive both including last active test card; repeat archive; restore draft → timestamp stable, draft remains unpublished, private inventory retained | Resource fields, filter counts and evidence of no deletion | W / F | Card correctness blocker / OFF |
+| ST-04b | A has one active and one archived fixture | Choose outgoing explicitly and dispatch one atomic swap; repeat unchanged payload → exchange succeeds once, retry returns state conflict | Request count, both resources, stable total/active and publication state | W / F | Transaction blocker / OFF |
+| ST-04c | Authorized set >15 synthetic cards, some archived | Inspect All/Active/Archived and follow filtered second page; send invalid archive_state → stable ordering per page, filtered totals and links, invalid 422 | Sanitized counts, query, status and page IDs limited to fixture labels | S business-data reads; possible session persistence / F | Dashboard correctness blocker / OFF |
+| ST-04d | Previously published archived fixture and separate archived draft | Restore each directly using DELETE on its archive subresource → 200, published intent unchanged and public 200 for published fixture; draft remains unpublished and public 404 | Both card resources, GET statuses, counts and cache headers | W / F | Restore or exposure blocker / OFF |
+| ST-05a | Archived A card with owned synthetic linked asset and test analytics | Open editor/private preview and owner analytics; edit benign field; try the same from B → A retains access, B denied, data preserved | Statuses, private no-store and before/after fixture state | W edit/session / F | Security/data blocker / OFF |
+| ST-06a | Published A fixture and asset; authorized archive/restore writes | Probe profile and asset with GET/HEAD, and QR image/destination, vCard and OG with GET before archive, after archive and after restore → 200/404/200 | Statuses, headers and sanitized absence of private content | W / F | Public exposure blocker / OFF |
+| ST-06b | Authorized synthetic analytics ingestion | Send valid public view to published fixture then archive and repeat → 204 initially, 404 after archive, no new event after archive | HTTP and scoped count delta | W / F synthetic event/card | Public exposure or integrity blocker / OFF |
+| ST-06c | Existing enabled QR destination only; synthetic token or previously authorized fixture; signing disabled | Resolve before and after archive or authorized slug reassignment → current identity only; absent/invalid target unavailable; do not issue passes | Redacted statuses and identity assertion, never record token | W only if archive/reassign fixture / F | Public identity blocker; N/A if no approved existing path / OFF |
+| ST-06d | Separate disposable published cards reserved for unpublish and permanent delete | Unpublish first via authorized card update; permanently delete second via card DELETE, not archive DELETE → public GET/HEAD 404 for each, card deletion only for second; related public resources unavailable | Mutation results, public status and absence of profile metadata | W / F surviving synthetic resources | Exposure/integrity blocker / OFF |
+| ST-06e | Reuse ST-06a test fixture and ST-06b event evidence | Use GET/HEAD only on routes with both contracts (public profile and public assets, including Next profile); GET generated QR, vCard and OG; verify normal QR destination independently → status/header expectations in public cache table, do not require HEAD parity on GET handlers | Per-route method, status, cache headers, body/metadata absence for unavailable GETs; reuse ST-06b event evidence | R for sessionless probes; S if stateful API reads / none beyond F | Public availability or cache blocker / OFF |
+| ST-07a | Desktop/mobile, synthetic owner with dirty profile and appearance | Archive from another tab, resume editor, check hidden public actions and intact drafts; exercise same-owner recovery and different-owner switch | Screens/action trace without PII; draft preserved only for same owner | W archive and sessions / F | Session/correctness blocker / OFF |
+| ST-07b | Two fixtures and controlled browser interruption authorized | Cancel archive/restore/swap; make one confirmed operation with interrupted readback → no replay; authoritative refetch before next action | Request count and resulting server state | W / F | Write-safety blocker / OFF |
+| ST-08a | Approved origin observation path and edge test fixture | Compare normal GET/HEAD and RSC navigation at edge/origin across ST-06a, including negative-cache recovery without cache-buster-only evidence → no shared stale HIT or cross-user representation | Status, Cache-Control, Age, CF-Cache-Status when present, timestamps and route class | R for sessionless probes; S if stateful API reads / none beyond F | Edge exposure blocker / OFF |
+| ST-08b | Same fixture and approved edge access | Repeat edge/origin checks for asset, QR, vCard and OG → unavailable state not cached, restored content live | Paired sanitized headers/results; absence of header alone not proof | R for sessionless probes; S if stateful API reads / none beyond F | Edge exposure blocker / OFF |
+| ST-09a | Authorized operator readback; no fixture | Verify enforcement off, Checkout unavailable, Wallet provider disabled, no mail/queue side effects beyond approved expectation; production revisions unchanged | Sanitized attestations and isolated operational evidence | R / none | Commercial or isolation blocker / OFF |
+| ST-10a | Run-scoped fixture inventory and explicit cleanup authorization | Delete only named synthetic cards/assets/accounts/events by approved mechanism; recheck references and intended counts → no orphan or unwanted delta | Counts, sanitized identifiers, cleanup exit results | W / this is cleanup | Integrity blocker / OFF |
+| ST-10b | Cleanup complete; no fixture | Recheck revisions, health, flags, ledger and unrelated data-integrity aggregates as permitted → unchanged baseline except approved deployment/activity | Final signed-off evidence bundle | R / none | Release blocker / OFF |
+| ST-10c | Approved staging-only aggregate snapshot, isolated verification role | Compare approved pre/post entitlement, retention and archive invariants excluding named synthetic writes → no unexpected changes affecting existing accounts | Sanitized counts/invariant results and accounted fixture deltas, no customer records | R / none beyond F | Data-integrity blocker / OFF |
