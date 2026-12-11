@@ -1,7 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { randomUUID } from 'node:crypto';
 import type { Page } from '@playwright/test';
-import { test, expect, png, type Session } from './support/fixtures';
+import { test, expect, png, setFixtureCoverage, type Session } from './support/fixtures';
 
 async function signIn(page: Page, session: Session) {
   await page.goto('/login');
@@ -517,11 +517,15 @@ test('a real client router transition isolates a pending write from the next car
 });
 
 test('a late unauthorized response cannot lock the replacement account', async ({ page, context, session }) => {
+  const enforced = process.env.ENTITLEMENT_ENFORCEMENT_ENABLED === 'true';
+  if (enforced) setFixtureCoverage(session.card, 'pro');
   await edit(page, session);
+  const branding = page.getByRole('checkbox', { name: 'Remove nought.one branding' });
+  if (enforced) await branding.check();
   const bio = page.getByLabel('Bio', { exact: true });
   await bio.fill('Draft belonging only to the first owner');
   const held = await holdMutation(page, `**/api/v1/cards/${session.card.id}`, 'PATCH');
-  await page.getByRole('button', { name: 'Save profile', exact: true }).click();
+  await page.getByRole('button', { name: enforced ? 'Save appearance' : 'Save profile', exact: true }).click();
   await held.entered;
   await page.request.get('http://localhost:8011/sanctum/csrf-cookie');
   const token = (await context.cookies()).find(cookie => cookie.name === 'XSRF-TOKEN')!.value;
@@ -541,6 +545,7 @@ test('a late unauthorized response cannot lock the replacement account', async (
     await expect(page.getByRole('heading', { name: 'Card unavailable' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Resume editing.' })).toHaveCount(0);
     await expect(bio).toHaveCount(0);
+    await expect(branding).toHaveCount(0);
   } finally {
     await other.close();
   }

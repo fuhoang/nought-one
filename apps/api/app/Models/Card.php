@@ -27,6 +27,7 @@ class Card extends Model
         'template_key',
         'theme_settings',
         'is_published',
+        'remove_promotional_branding',
     ];
 
     protected function casts(): array
@@ -34,6 +35,7 @@ class Card extends Model
         return [
             'theme_settings' => 'array',
             'is_published' => 'boolean',
+            'remove_promotional_branding' => 'boolean',
             'archived_at' => 'immutable_datetime',
         ];
     }

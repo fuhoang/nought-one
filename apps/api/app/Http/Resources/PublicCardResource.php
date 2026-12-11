@@ -11,6 +11,7 @@ class PublicCardResource extends JsonResource
     public function toArray(Request $request): array
     {
         return [
+            'show_promotional_branding' => ! ($this->can_remove_promotional_branding && $this->remove_promotional_branding),
             'slug' => $this->slug,
             'display_name' => $this->display_name,
             'job_title' => $this->job_title,

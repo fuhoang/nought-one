@@ -7,7 +7,7 @@ import { useConfirmation } from './confirm-dialog';
 import { LinksEditor } from './links-editor';
 import { useEditorOperation, type EditorOperation } from './editor-operation';
 import { AssetsEditor } from './assets-editor';
-import { appearanceOf, type Appearance } from '@/lib/card-appearance';
+import { editorAppearanceOf, type EditorAppearance } from '@/lib/card-appearance';
 import { AppearanceEditor } from './appearance-editor';
 import { CardPreview } from './card-preview';
 import { cardQuotaMessage, isCardQuotaConflict, useEntitlements } from '@/lib/entitlements';
@@ -34,8 +34,8 @@ export function CardEditor({ origin, site, id, locked, authority, onUnauthorized
   const mayHavePublicUrl = !!card && (statusCheck !== 'ready' || (card.is_published && !card.effective_archived));
   const [draft, setDraft] = useState<ProfileDraft>(profileDraft());
   const [saved, setSaved] = useState<ProfileDraft>(profileDraft());
-  const [appearance, setAppearance] = useState<Appearance>(appearanceOf());
-  const [savedAppearance, setSavedAppearance] = useState<Appearance>(appearanceOf());
+  const [appearance, setAppearance] = useState<EditorAppearance>(editorAppearanceOf());
+  const [savedAppearance, setSavedAppearance] = useState<EditorAppearance>(editorAppearanceOf());
   const [assetVersion, setAssetVersion] = useState(0);
   const updateLinks = useCallback((links: CardLink[]) => setCard(previous => previous && { ...previous, links }), []);
   const updateAssets = useCallback((assets: CardAsset[]) => { setCard(previous => previous && { ...previous, assets }); setAssetVersion(value => value + 1); }, []);
@@ -68,7 +68,7 @@ export function CardEditor({ origin, site, id, locked, authority, onUnauthorized
       : Promise.reject(new ApiError(404, 'This card is unavailable.'));
     request.then(({ data }) => {
       if (controller.signal.aborted || authority.aborted) return;
-      setCard(data); setDraft(profileDraft(data)); setSaved(profileDraft(data)); setAppearance(appearanceOf(data)); setSavedAppearance(appearanceOf(data)); setLoadError(''); setLoading(false);
+      setCard(data); setDraft(profileDraft(data)); setSaved(profileDraft(data)); setAppearance(editorAppearanceOf(data)); setSavedAppearance(editorAppearanceOf(data)); setLoadError(''); setLoading(false);
     }).catch(error => {
       if (controller.signal.aborted || authority.aborted) return;
       setLoadError(errorMessage(error, onUnauthorized)); setLoading(false);
@@ -89,6 +89,7 @@ export function CardEditor({ origin, site, id, locked, authority, onUnauthorized
       if (!hasArchiveStatus(status, id)) throw new Error('Invalid card status');
       setCard(previous => previous?.id === id ? {
         ...previous, archived_at: status.archived_at, effective_archived: status.effective_archived, is_published: status.is_published,
+        can_remove_promotional_branding: status.can_remove_promotional_branding,
       } : previous);
       setStatusCheck('ready');
     }).catch(failure => {
@@ -189,11 +190,16 @@ export function CardEditor({ origin, site, id, locked, authority, onUnauthorized
     if (!card || !operation) return;
     setFields({});
     try {
-      const { data } = await apiRequest<{ data: Card }>(origin, `/api/v1/cards/${card.id}`, { method: 'PATCH', data: appearance, canDispatch: operation.isCurrent });
+      const { remove_promotional_branding, ...theme } = appearance;
+      const brandingChanged = canRemoveBranding && remove_promotional_branding !== savedAppearance.remove_promotional_branding;
+      const { data } = await apiRequest<{ data: Card }>(origin, `/api/v1/cards/${card.id}`, {
+        method: 'PATCH', data: { ...theme, ...(brandingChanged ? { remove_promotional_branding } : {}) },
+        canDispatch: operation.isCurrent,
+      });
       if (!operation.isCurrent()) return;
-      setCard(previous => previous && { ...previous, template_key: data.template_key, theme_settings: data.theme_settings, archived_at: data.archived_at, effective_archived: data.effective_archived, is_published: data.is_published });
+      setCard(previous => previous && { ...previous, template_key: data.template_key, theme_settings: data.theme_settings, can_remove_promotional_branding: data.can_remove_promotional_branding, archived_at: data.archived_at, effective_archived: data.effective_archived, is_published: data.is_published });
       setStatusCheck('ready');
-      const persisted = appearanceOf(data);
+      const persisted = editorAppearanceOf(data);
       setAppearance(persisted); setSavedAppearance(persisted); setMessage('Appearance saved. Profile edits remain separate.');
     } catch (error) { fail(error, operation); } finally { finish(operation); }
   }
@@ -205,7 +211,7 @@ export function CardEditor({ origin, site, id, locked, authority, onUnauthorized
       if (!await confirm(`${action} this card?`, card.is_published ? 'Your public card, contact download and public images will become unavailable.' : 'Your saved profile, visible links and images will become public. Unsaved profile and appearance edits will not be included.', action)) return;
       const { data } = await apiRequest<{ data: Card }>(origin, `/api/v1/cards/${card.id}`, { method: 'PATCH', data: { is_published: !card.is_published }, canDispatch: operation.isCurrent });
       if (!operation.isCurrent()) return;
-      setCard(previous => previous && { ...previous, is_published: data.is_published, archived_at: data.archived_at, effective_archived: data.effective_archived });
+      setCard(previous => previous && { ...previous, is_published: data.is_published, can_remove_promotional_branding: data.can_remove_promotional_branding, archived_at: data.archived_at, effective_archived: data.effective_archived });
       setStatusCheck('ready');
       setMessage(data.effective_archived ? 'Publication preference saved. This card is archived and not public.' : data.is_published ? 'Card published. Unsaved profile and appearance edits remain unsaved.' : 'Card unpublished.');
     } catch (error) { fail(error, operation); } finally { finish(operation); }
@@ -221,6 +227,7 @@ export function CardEditor({ origin, site, id, locked, authority, onUnauthorized
       allowLeave.current = true; window.location.assign('/dashboard');
     } catch (error) { fail(error, operation); } finally { finish(operation); }
   }
+  const canRemoveBranding = statusCheck === 'ready' && card?.can_remove_promotional_branding === true;
   const labels: Record<keyof ProfileDraft, string> = { display_name: 'Display name', slug: 'Public URL slug', job_title: 'Job title', company: 'Company', bio: 'Bio', phone: 'Phone', email: 'Contact email', website: 'Website', location: 'Location' };
   const limits: Partial<Record<keyof ProfileDraft, number>> = { display_name: 150, slug: 100, job_title: 150, company: 150, phone: 30, email: 255, website: 2048, location: 255 };
   return <div className="account-shell editor-shell">
@@ -257,9 +264,9 @@ export function CardEditor({ origin, site, id, locked, authority, onUnauthorized
           {entitlement.status === 'error' && <p role="status" className="field-hint">Card allowance is temporarily unavailable.</p>}
           <button className="button button-secondary" type="button" disabled={entitlement.status === 'loading'} onClick={refreshEntitlements}>{entitlement.status === 'loading' ? 'Checking allowance…' : 'Check card allowance again'}</button>
         </>}
-        {card && <><AppearanceEditor draft={appearance} saved={savedAppearance} onChange={setAppearance} onSave={saveAppearance} disabled={busy || locked} fields={fields} /><LinksEditor onChange={updateLinks} origin={origin} cardId={card.id} initial={card.links} confirm={confirm} onUnauthorized={onUnauthorized} authority={authority} markDirty={markDirty} disabled={busy || locked} />
+        {card && <><AppearanceEditor canRemoveBranding={canRemoveBranding} draft={appearance} saved={savedAppearance} onChange={setAppearance} onSave={saveAppearance} disabled={busy || locked} fields={fields} /><LinksEditor onChange={updateLinks} origin={origin} cardId={card.id} initial={card.links} confirm={confirm} onUnauthorized={onUnauthorized} authority={authority} markDirty={markDirty} disabled={busy || locked} />
           <AssetsEditor onChange={updateAssets} origin={origin} cardId={card.id} initial={card.assets} markDirty={markDirty} confirm={confirm} onUnauthorized={onUnauthorized} authority={authority} disabled={busy || locked} /></>}
-        </div>{card && <CardPreview card={card} draft={draft} appearance={appearance} dirty={profileDirty || appearanceDirty} origin={origin} assetVersion={assetVersion} onUnauthorized={onUnauthorized} />}</div>
+        </div>{card && <CardPreview hideBranding={canRemoveBranding && appearance.remove_promotional_branding} card={card} draft={draft} appearance={appearance} dirty={profileDirty || appearanceDirty} origin={origin} assetVersion={assetVersion} onUnauthorized={onUnauthorized} />}</div>
       </>}
     </main><footer className="account-footer">A simple way to stay connected.</footer>{modal}
   </div>;

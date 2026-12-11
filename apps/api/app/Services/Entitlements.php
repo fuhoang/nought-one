@@ -34,6 +34,11 @@ final class Entitlements
         return PlanId::Free;
     }
 
+    public function canRemovePromotionalBranding(?AccountEntitlement $entitlement, CarbonImmutable $at): bool
+    {
+        return $this->enforcementEnabled() && $this->effectivePlan($entitlement, $at) === PlanId::Pro;
+    }
+
     public function inTransition(?AccountEntitlement $entitlement, CarbonImmutable $at): bool
     {
         return $entitlement?->transition_starts_at !== null

@@ -23,6 +23,7 @@ class PublicCardTest extends TestCase
 
         $this->getJson('/api/v1/public/cards/alex-smith')->assertOk()->assertExactJson([
             'data' => [
+                'show_promotional_branding' => true,
                 'slug' => 'alex-smith', 'display_name' => 'Alex Smith',
                 'job_title' => 'Designer', 'company' => 'Acme', 'bio' => 'Hello',
                 'phone' => '+44 1234 567890', 'email' => 'alex@example.com',

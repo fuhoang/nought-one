@@ -17,6 +17,7 @@ class UpdateCardRequest extends StoreCardRequest
     public function rules(): array
     {
         $rules = parent::rules();
+        $rules['remove_promotional_branding'] = ['sometimes', 'boolean:strict'];
         array_unshift($rules['slug'], 'sometimes');
         array_unshift($rules['display_name'], 'sometimes');
         $rules['slug'][array_key_last($rules['slug'])] = Rule::unique(Card::class, 'slug')->ignore($this->route('card'));

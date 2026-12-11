@@ -53,7 +53,9 @@ final class CardAvailability
             return null;
         }
 
-        $retained = $this->snapshotRetained($card->retention_snapshot, $this->snapshotCoverage($card->coverage_snapshot), $at);
+        $coverage = $this->snapshotCoverage($card->coverage_snapshot);
+        $retained = $this->snapshotRetained($card->retention_snapshot, $coverage, $at);
+        $card->can_remove_promotional_branding = $this->entitlements->canRemovePromotionalBranding($coverage, $at);
         unset($card->coverage_snapshot, $card->retention_snapshot);
 
         return $retained === null || in_array($card->id, $retained, true) ? $card : null;
@@ -105,8 +107,11 @@ final class CardAvailability
     /** @param iterable<Card> $cards */
     public function annotateOwnerCards(User $owner, iterable $cards, CarbonImmutable $at): void
     {
-        $retained = $this->entitlements->enforcementEnabled() ? $this->ownerSnapshot($owner, $at)['retained_ids'] : null;
+        $snapshot = $this->entitlements->enforcementEnabled() ? $this->ownerSnapshot($owner, $at) : null;
+        $retained = $snapshot['retained_ids'] ?? null;
+        $canRemoveBranding = $this->entitlements->canRemovePromotionalBranding($snapshot['coverage'] ?? null, $at);
         foreach ($cards as $card) {
+            $card->can_remove_promotional_branding = $canRemoveBranding;
             $card->effective_archived = $card->archived_at !== null
                 || ($retained !== null && ! in_array($card->id, $retained, true));
         }
@@ -158,7 +163,9 @@ final class CardAvailability
         $allowance = $this->commercialLimit($coverage, $at);
         $snapshot = $snapshots->firstWhere('allowance', '===', $allowance);
         $attributes = json_decode($snapshot->cards ?? '[]', true, flags: JSON_THROW_ON_ERROR);
+        $canRemoveBranding = $this->entitlements->canRemovePromotionalBranding($coverage, $at);
         foreach ($attributes as &$card) {
+            $card['can_remove_promotional_branding'] = $canRemoveBranding;
             // JSON aggregation decodes the JSONB value; Eloquent's cast expects raw JSON.
             $card['theme_settings'] = $card['theme_settings'] === null ? null : json_encode($card['theme_settings'], JSON_THROW_ON_ERROR);
         }
@@ -292,7 +299,7 @@ final class CardAvailability
                 $this->writeArchiveState($card, $at);
             }
 
-            return $this->archiveResponseCard($card);
+            return $this->archiveResponseCard($card, $coverage, $at);
         });
     }
 
@@ -309,13 +316,14 @@ final class CardAvailability
                 $this->writeArchiveState($card, null);
             }
 
-            return $this->archiveResponseCard($card);
+            return $this->archiveResponseCard($card, $coverage, $at);
         });
     }
 
-    private function archiveResponseCard(Card $card): Card
+    private function archiveResponseCard(Card $card, ?AccountEntitlement $coverage, CarbonImmutable $at): Card
     {
         $card->refresh();
+        $card->can_remove_promotional_branding = $this->entitlements->canRemovePromotionalBranding($coverage, $at);
         // Reconciliation has already materialized the effective state under the owner lock.
         $card->effective_archived = $card->archived_at !== null;
 
@@ -354,8 +362,8 @@ final class CardAvailability
             $this->exchangeArchiveStates($active, $archived, $at);
 
             return [
-                'archived_card' => $this->archiveResponseCard($active),
-                'restored_card' => $this->archiveResponseCard($archived),
+                'archived_card' => $this->archiveResponseCard($active, $coverage, $at),
+                'restored_card' => $this->archiveResponseCard($archived, $coverage, $at),
             ];
         });
     }
