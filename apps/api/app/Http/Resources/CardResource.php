@@ -10,6 +10,8 @@ class CardResource extends PublicCardResource
     {
         return [
             'id' => $this->id,
+            'remove_promotional_branding' => (bool) $this->remove_promotional_branding,
+            'can_remove_promotional_branding' => (bool) $this->can_remove_promotional_branding,
             ...parent::toArray($request),
             'assets' => CardAssetResource::collection($this->whenLoaded('assets')),
             'links' => CardLinkResource::collection($this->whenLoaded('links')),

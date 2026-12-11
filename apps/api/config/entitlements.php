@@ -20,6 +20,7 @@ return [
         'contact_downloads',
         'standard_appearance',
         'standard_analytics',
+        'remove_promotional_branding',
     ],
 
     'plans' => [
@@ -36,7 +37,6 @@ return [
             'templates' => [...CardAppearance::TEMPLATES, 'editorial', 'signature'],
             'analytics_days' => [7, 30, 90],
             'planned_features' => [
-                'remove_promotional_branding',
                 'premium_templates',
                 'custom_accent',
                 'custom_qr_colors',

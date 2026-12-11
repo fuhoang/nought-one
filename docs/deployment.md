@@ -1180,3 +1180,18 @@ The matrix contains **26 individual cases**. None has been executed.
 | ST-10a | Run-scoped fixture inventory and explicit cleanup authorization | Delete only named synthetic cards/assets/accounts/events by approved mechanism; recheck references and intended counts → no orphan or unwanted delta | Counts, sanitized identifiers, cleanup exit results | W / this is cleanup | Integrity blocker / OFF |
 | ST-10b | Cleanup complete; no fixture | Recheck revisions, health, flags, ledger and unrelated data-integrity aggregates as permitted → unchanged baseline except approved deployment/activity | Final signed-off evidence bundle | R / none | Release blocker / OFF |
 | ST-10c | Approved staging-only aggregate snapshot, isolated verification role | Compare approved pre/post entitlement, retention and archive invariants excluding named synthetic writes → no unexpected changes affecting existing accounts | Sanitized counts/invariant results and accounted fixture deltas, no customer records | R / none beyond F | Data-integrity blocker / OFF |
+
+### Phase 07 card branding preference
+
+The Phase 07 migration adds a non-null boolean to cards, defaulting to false
+for both existing and new cards. Apply it before serving Phase 07 writes.
+Rolling the migration back drops the saved preferences, so prefer rolling back
+the application while leaving the additive column in place. The Phase 06 staging
+backup and retention obligations still apply.
+
+The owner card API exposes the saved `remove_promotional_branding` boolean and
+the current `can_remove_promotional_branding` boolean. Owner PATCH accepts only
+a JSON boolean for the preference; omitting it preserves the stored value.
+Only the effective `show_promotional_branding` boolean is exposed publicly.
+Enforcement disabled always means branded public cards. No environment flag
+change is required for this migration.

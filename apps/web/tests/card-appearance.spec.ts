@@ -1,4 +1,4 @@
-import { test, expect, png, type Session } from './support/fixtures';
+import { test, expect, png, setFixtureCoverage, type Session } from './support/fixtures';
 import type { Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { appearanceOf, safeWebsite } from '../lib/card-appearance';
@@ -11,6 +11,55 @@ async function edit(page: Page, session: Session) {
 async function stored(session: Session) { return (await (await session.api.get(`/api/v1/cards/${session.card.id}`)).json()).data; }
 const preview = (page: Page) => page.getByRole('region', { name: 'Live preview', exact: true });
 const appearance = (page: Page) => page.getByRole('region', { name: 'Appearance', exact: true });
+
+test('Pro branding preview, discard, save, and server rendering', async ({ page, session, playwright }) => {
+  test.skip(process.env.ENTITLEMENT_ENFORCEMENT_ENABLED !== 'true', 'Requires isolated enforcement-enabled API');
+  setFixtureCoverage(session.card, 'pro');
+  await edit(page, session);
+  const setting = page.getByRole('checkbox', { name: 'Remove nought.one branding' });
+  const branding = preview(page).locator('.card-brand, .card-colophon');
+  await expect(branding).toHaveCount(2);
+  await setting.check();
+  await expect(branding).toHaveCount(0);
+  await appearance(page).getByRole('button', { name: 'Discard appearance changes' }).click();
+  await expect(setting).not.toBeChecked();
+  await expect(branding).toHaveCount(2);
+
+  await setting.check();
+  await appearance(page).getByRole('button', { name: 'Save appearance', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Appearance saved.' })).toBeVisible();
+  await page.reload();
+  await expect(setting).toBeChecked();
+  expect((await stored(session)).remove_promotional_branding).toBe(true);
+
+  const guest = await playwright.request.newContext({ baseURL: 'http://localhost:3011' });
+  try {
+    const path = `/c/${session.card.slug}`;
+    const unbranded = await (await guest.get(path)).text();
+    expect(unbranded).not.toContain('class="card-brand"');
+    expect(unbranded).not.toContain('class="card-colophon"');
+    expect(unbranded).toContain('Studio Morgan');
+    expect(unbranded).toContain('Skip to contact details');
+
+    setFixtureCoverage(session.card, 'expired');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(setting).toBeDisabled();
+    await expect(setting).toBeChecked();
+    await expect(branding).toHaveCount(2);
+    const branded = await (await guest.get(path)).text();
+    expect(branded).toContain('class="card-brand"');
+    expect(branded).toContain('class="card-colophon"');
+  } finally {
+    await guest.dispose();
+  }
+});
+
+test('branding is shown when removal is unavailable', async ({ page, session }) => {
+  if (process.env.ENTITLEMENT_ENFORCEMENT_ENABLED !== 'true') setFixtureCoverage(session.card, 'pro');
+  await edit(page, session);
+  await expect(page.getByRole('checkbox', { name: 'Remove nought.one branding' })).toBeDisabled();
+  await expect(preview(page).locator('.card-brand, .card-colophon')).toHaveCount(2);
+});
 
 test('legacy and unsafe appearance or URL values normalize safely', () => {
   expect(appearanceOf()).toEqual({ template_key: 'minimal', theme_settings: { mode: 'light', accent: 'neutral' } });

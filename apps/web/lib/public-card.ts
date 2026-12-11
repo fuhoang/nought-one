@@ -47,6 +47,7 @@ export function parsePublicCard(value: unknown, slug: string): PublicCard {
     assets.push({ type: asset.type as 'avatar' | 'logo', url: url.href });
   }
   return {
+    show_promotional_branding: value.show_promotional_branding !== false,
     slug, display_name: value.display_name, ...appearanceOf(value),
     job_title: optional.job_title, company: optional.company, bio: optional.bio,
     phone: optional.phone, email: optional.email, location: optional.location,

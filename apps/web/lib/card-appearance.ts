@@ -21,6 +21,12 @@ export function appearanceOf(card?: { template_key?: unknown; theme_settings?: u
   };
 }
 
+export type EditorAppearance = Appearance & { remove_promotional_branding: boolean };
+
+export function editorAppearanceOf(card?: Parameters<typeof appearanceOf>[0] & { remove_promotional_branding?: boolean }): EditorAppearance {
+  return { ...appearanceOf(card), remove_promotional_branding: card?.remove_promotional_branding === true };
+}
+
 export function safeWebsite(value: string | null | undefined): string | null {
   if (!value || /[\u0000-\u0020\u007f]/.test(value)) return null;
   try {

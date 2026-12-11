@@ -12,6 +12,7 @@ export type CardProfile = {
   website: string | null;
   location: string | null;
   template_key: string;
+  show_promotional_branding?: boolean;
   theme_settings?: ThemeSettings | null;
   links: { type: string; label: string; url: string }[];
   assets: { type: 'avatar' | 'logo'; url: string }[];
