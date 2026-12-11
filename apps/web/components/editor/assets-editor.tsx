@@ -5,6 +5,7 @@ import type { CardAsset } from '@/lib/cards';
 import { errorMessage, type PanelProps } from './card-editor';
 import type { Confirm } from './confirm-dialog';
 import { PrivateCardImage } from './private-card-image';
+import { useEditorOperation } from './editor-operation';
 async function validateImage(file: File) {
   if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) throw new Error('Choose a JPEG, PNG or WebP image.');
   if (file.size > 2048 * 1024) throw new Error('Images must be 2 MB or smaller.');
@@ -13,9 +14,10 @@ async function validateImage(file: File) {
   const valid = bitmap.width >= 32 && bitmap.height >= 32 && bitmap.width <= 2048 && bitmap.height <= 2048;
   bitmap.close(); if (!valid) throw new Error('Image width and height must each be between 32 and 2048 pixels.');
 }
-export function AssetsEditor({ origin, cardId, initial, confirm, onUnauthorized, disabled, markDirty, onChange }: PanelProps & { initial: CardAsset[]; onChange: (assets: CardAsset[]) => void; markDirty: (key: string, value: boolean) => void; confirm: Confirm; disabled: boolean }) {
+export function AssetsEditor({ origin, cardId, initial, confirm, onUnauthorized, authority, disabled, markDirty, onChange }: PanelProps & { initial: CardAsset[]; onChange: (assets: CardAsset[]) => void; markDirty: (key: string, value: boolean) => void; confirm: Confirm; authority: AbortSignal; disabled: boolean }) {
   const [assets, setAssets] = useState(initial); const [versions, setVersions] = useState({ avatar: 0, logo: 0 });
-  const [busy, setBusy] = useState(false); const running = useRef(false); const [error, setError] = useState(''); const [message, setMessage] = useState('');
+  const { busy, begin, finish } = useEditorOperation(authority, disabled);
+  const [error, setError] = useState(''); const [message, setMessage] = useState('');
   const [failedUpload, setFailedUpload] = useState<{ file: File; type: CardAsset['type'] } | null>(null);
   useEffect(() => { onChange(assets); }, [assets, onChange]);
   const inputs = useRef<Partial<Record<CardAsset['type'], HTMLInputElement | null>>>({});
@@ -25,28 +27,34 @@ export function AssetsEditor({ origin, cardId, initial, confirm, onUnauthorized,
     if (file) await uploadFile(file, type);
   }
   async function uploadFile(file: File, type: CardAsset['type']) {
-    if (running.current || disabled) return;
-    running.current = true; setBusy(true); setError(''); setMessage(''); setFailedUpload(null);
+    const operation = begin();
+    if (!operation) return;
+    setError(''); setMessage(''); setFailedUpload(null);
     let validated = false;
     try {
       await validateImage(file); validated = true; const form = new FormData(); form.set('type', type); form.set('file', file);
-      const { data } = await apiRequest<{ data: CardAsset }>(origin, `/api/v1/cards/${cardId}/assets`, { method: 'POST', data: form });
+      const { data } = await apiRequest<{ data: CardAsset }>(origin, `/api/v1/cards/${cardId}/assets`, { method: 'POST', data: form, canDispatch: operation.isCurrent });
+      if (!operation.isCurrent()) return;
       setAssets(previous => [...previous.filter(item => item.type !== type), data]); setVersions(previous => ({ ...previous, [type]: previous[type] + 1 })); setMessage(`${type === 'avatar' ? 'Avatar' : 'Logo'} saved.`);
       if (inputs.current[type]) inputs.current[type]!.value = '';
     } catch (error) {
+      if (!operation.isCurrent()) return;
       if (validated) setFailedUpload({ file, type });
       setError(`${errorMessage(error, onUnauthorized)} Your existing image has not been removed by the editor.`);
     }
-    finally { running.current = false; setBusy(false); }
+    finally { finish(operation); }
   }
   async function remove(asset: CardAsset) {
-    if (running.current || disabled) return;
-    running.current = true; setBusy(true); setError(''); setMessage('');
+    const operation = begin();
+    if (!operation) return;
+    setError(''); setMessage('');
     try {
       if (!await confirm(`Remove ${asset.type}?`, 'This image will be removed from the card.', 'Remove image')) return;
-      await apiRequest(origin, `/api/v1/cards/${cardId}/assets/${asset.id}`, { method: 'DELETE' }); setAssets(previous => previous.filter(item => item.id !== asset.id)); setMessage('Image removed.');
-    } catch (error) { setError(errorMessage(error, onUnauthorized)); }
-    finally { running.current = false; setBusy(false); }
+      await apiRequest(origin, `/api/v1/cards/${cardId}/assets/${asset.id}`, { method: 'DELETE', canDispatch: operation.isCurrent });
+      if (!operation.isCurrent()) return;
+      setAssets(previous => previous.filter(item => item.id !== asset.id)); setMessage('Image removed.');
+    } catch (error) { if (operation.isCurrent()) setError(errorMessage(error, onUnauthorized)); }
+    finally { finish(operation); }
   }
   return <section className="editor-section" aria-labelledby="images-heading"><h2 id="images-heading">Images</h2><p className="section-help">Choosing a file uploads and saves it immediately. Profile edits remain unsaved. JPEG, PNG or WebP; maximum 2 MB; width and height 32–2048 pixels.</p>
     <div className="editor-images">{(['avatar', 'logo'] as const).map(type => { const asset = assets.find(item => item.type === type);

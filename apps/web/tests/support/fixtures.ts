@@ -22,7 +22,7 @@ export function setFixtureArchive(card: CardFixture, archive: boolean): void {
   `, archive ? 'archive' : 'restore');
 }
 
-export function setFixtureCoverage(card: CardFixture, coverage: 'pro' | 'expired'): void {
+export function setFixtureCoverage(card: CardFixture, coverage: 'pro' | 'expired' | 'transition'): void {
   runCardFixture(card, String.raw`
     $connection->transaction(function () use ($card, $argv) {
         $owner = $card->user()->lockForUpdate()->firstOrFail();
@@ -31,6 +31,8 @@ export function setFixtureCoverage(card: CardFixture, coverage: 'pro' | 'expired
         $owner->accountEntitlement()->save($entitlement->forceFill([
             'coverage_starts_at' => $now->subWeek(),
             'paid_through_at' => $argv[3] === 'pro' ? $now->addWeek() : $now->subSecond(),
+            'transition_starts_at' => $argv[3] === 'transition' ? $now->subDay() : null,
+            'transition_expires_at' => $argv[3] === 'transition' ? $now->addDays(29) : null,
         ]));
     });
   `, coverage);
@@ -78,3 +80,31 @@ export const test = base.extend<{ session: Session }>({
   },
 });
 export { expect };
+
+export function seedRetentionCandidates(card: CardFixture): void {
+  runCardFixture(card, String.raw`
+    for ($i = 1; $i <= 16; $i++) {
+        $card->user->cards()->make([
+            'slug' => 'retention-'.Illuminate\Support\Str::uuid(),
+            'display_name' => $i <= 2 ? str_repeat('Long duplicate card name ', 4) : 'Retention draft '.$i,
+            'is_published' => false,
+            'template_key' => 'minimal',
+        ])->forceFill(['created_at' => now()->subDays(30 - $i)])->save();
+    }
+  `, '');
+}
+
+export function setFixtureRetentionTransition(card: CardFixture): void {
+  runCardFixture(card, String.raw`
+    $now = Carbon\CarbonImmutable::now('UTC');
+    $owner = $card->user;
+    $row = $owner->accountEntitlement()->firstOrNew();
+    $owner->accountEntitlement()->save($row->forceFill([
+        'coverage_starts_at' => $now->subWeek(),
+        'paid_through_at' => $now->addWeek(),
+        'suspended_at' => $now->subDay(),
+        'transition_starts_at' => $now->subDay(),
+        'transition_expires_at' => $now->addDays(29),
+    ]));
+  `, '');
+}

@@ -7,6 +7,7 @@ use App\Models\Card;
 use App\Models\User;
 use App\Services\CardAvailability;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -142,26 +143,83 @@ class CardQuotaConcurrencyTest extends TestCase
         $this->assertSame(2, $owner->cards()->whereNull('archived_at')->count());
     }
 
-    public function test_concurrent_restorations_cannot_overfill_the_active_allowance(): void
+    #[DataProvider('restorationRaces')]
+    public function test_concurrent_restorations(bool $pro, int $limit, bool $duplicate, bool $enforced): void
     {
         $owner = User::factory()->create();
-        Card::factory()->for($owner)->create();
-        $archives = Card::factory()->for($owner)->count(2)->create();
-        foreach ($archives as $archive) {
-            app(CardAvailability::class)->archive($owner, $archive->id);
+        if ($pro) {
+            $this->grantCoverage($owner);
         }
+        Card::factory()->for($owner)->count($limit - 1)->create();
+        $archives = Card::factory()->for($owner)->count(2)->create(['archived_at' => now()]);
+        $operation = $enforced ? 'restore-api' : 'restore-api-unlimited';
 
         $this->lockOwner($owner);
-        $first = $this->startRequest($owner, $archives[0]->id, 'restore');
-        $second = $this->startRequest($owner, $archives[1]->id, 'restore');
+        $first = $this->startRequest($owner, $archives[0]->id, $operation);
+        $second = $this->startRequest($owner, $archives[$duplicate ? 0 : 1]->id, $operation);
         $this->waitForOwnerLock($first);
         $this->waitForOwnerLock($second);
         DB::commit();
 
-        $statuses = [$this->finishRequest($first)['status'], $this->finishRequest($second)['status']];
-        sort($statuses);
-        $this->assertSame([200, 409], $statuses);
-        $this->assertSame(2, $owner->cards()->whereNull('archived_at')->count());
+        $results = [$this->finishRequest($first), $this->finishRequest($second)];
+        usort($results, static fn (array $left, array $right): int => $left['status'] <=> $right['status']);
+        $conflict = $enforced && ! $duplicate;
+        $this->assertSame([200, $conflict ? 409 : 200], array_column($results, 'status'));
+        if ($conflict) {
+            $this->assertSame('restore_capacity_exceeded', $results[1]['body']['code']);
+        }
+        $this->assertSame($enforced ? $limit : $limit + 1, $owner->cards()->whereNull('archived_at')->count());
+        $this->assertSame($limit + 1, $owner->cards()->count());
+    }
+
+    public static function restorationRaces(): array
+    {
+        return [
+            'free' => [false, 2, false, true],
+            'pro' => [true, 10, false, true],
+            'duplicate' => [false, 2, true, true],
+            'unenforced' => [false, 2, false, false],
+        ];
+    }
+
+    #[DataProvider('archiveRaceOperations')]
+    public function test_restore_serializes_with_card_mutations(string $operation, int $status): void
+    {
+        $owner = User::factory()->create();
+        $active = Card::factory()->for($owner)->published()->create();
+        $archived = Card::factory()->for($owner)->published()->create(['archived_at' => now()]);
+        $unrelated = Card::factory()->create(['archived_at' => now()]);
+        $target = $operation === 'create' ? 'overlap-create' : $active->id;
+        if ($operation === 'reconcile') {
+            Card::factory()->for($owner)->count(2)->create();
+        }
+
+        $this->lockOwner($owner);
+        $restore = $this->startRequest($owner, $archived->id, 'restore-api');
+        $mutation = $this->startRequest($owner, $target, $operation);
+        $this->waitForOwnerLock($restore);
+        $this->waitForOwnerLock($mutation);
+        $independent = $this->startRequest($unrelated->user, $unrelated->id, 'restore-api');
+        $this->assertSame(200, $this->finishRequest($independent)['status']);
+        DB::commit();
+
+        $restoreResult = $this->finishRequest($restore);
+        $this->assertSame($operation === 'reconcile' ? 409 : 200, $restoreResult['status']);
+        $this->assertSame($status, $this->finishRequest($mutation)['status']);
+        $this->assertTrue($archived->refresh()->is_published);
+        $this->assertSame($operation === 'reconcile', $archived->archived_at !== null);
+        $this->assertLessThanOrEqual(2, $owner->cards()->whereNull('archived_at')->count());
+    }
+
+    public static function archiveRaceOperations(): array
+    {
+        return [
+            'archive' => ['archive-api', 200],
+            'create' => ['create', 409],
+            'delete' => ['delete-card', 204],
+            'publish' => ['publish', 200],
+            'reconcile' => ['reconcile', 200],
+        ];
     }
 
     public function test_concurrent_swaps_cannot_displace_the_same_active_card_twice(): void
@@ -186,6 +244,286 @@ class CardQuotaConcurrencyTest extends TestCase
         $this->assertSame(1, $owner->cards()->whereNull('archived_at')->count());
         $this->assertNotNull($active->fresh()->archived_at);
         $this->assertTrue($active->fresh()->is_published);
+    }
+
+    #[DataProvider('swapPairs')]
+    public function test_concurrent_customer_swaps_cannot_displace_or_restore_twice(int $outgoing, int $incoming): void
+    {
+        $owner = User::factory()->create();
+        $active = Card::factory()->for($owner)->count(2)->create();
+        $archived = Card::factory()->for($owner)->count(2)->create(['archived_at' => now()]);
+
+        $this->lockOwner($owner);
+        $first = $this->startRequest($owner, $active[0]->id, 'swap-api', $archived[0]->id);
+        $second = $this->startRequest($owner, $active[$outgoing]->id, 'swap-api', $archived[$incoming]->id);
+        $this->waitForOwnerLock($first);
+        $this->waitForOwnerLock($second);
+        DB::commit();
+
+        $results = [$this->finishRequest($first), $this->finishRequest($second)];
+        $this->assertEqualsCanonicalizing([200, 409], array_column($results, 'status'));
+        foreach ($results as $result) {
+            if ($result['status'] === 409) {
+                $this->assertSame('swap_state_conflict', $result['body']['code']);
+            }
+        }
+        $this->assertSame(1, $owner->cards()->whereIn('id', $archived->modelKeys())->whereNull('archived_at')->count());
+        $this->assertSame(2, $owner->cards()->whereNull('archived_at')->count());
+        $this->assertSame(4, $owner->cards()->count());
+    }
+
+    public static function swapPairs(): array
+    {
+        return ['duplicate' => [0, 0], 'same outgoing' => [0, 1], 'same incoming' => [1, 0]];
+    }
+
+    #[DataProvider('swapCompetitors')]
+    public function test_customer_swap_serializes_with_existing_writes(string $operation, int $otherStatus, array $swapStatuses): void
+    {
+        $owner = User::factory()->create();
+        $outgoing = Card::factory()->for($owner)->create();
+        $incoming = Card::factory()->for($owner)->create(['archived_at' => now()]);
+        if ($operation === 'reconcile') {
+            $outgoing->update(['is_published' => true]);
+            Card::factory()->for($owner)->published()->create();
+            $excess = Card::factory()->for($owner)->create();
+        }
+        $otherOwner = User::factory()->create();
+        $otherOutgoing = Card::factory()->for($otherOwner)->create();
+        $otherIncoming = Card::factory()->for($otherOwner)->create(['archived_at' => now()]);
+        $target = match ($operation) {
+            'create' => 'swap-overlap-create',
+            'restore-api' => $incoming->id,
+            default => $outgoing->id,
+        };
+
+        $this->lockOwner($owner);
+        $swap = $this->startRequest($owner, $outgoing->id, 'swap-api', $incoming->id);
+        $other = $this->startRequest($owner, $target, $operation);
+        $this->waitForOwnerLock($swap);
+        $this->waitForOwnerLock($other);
+        $independent = $this->startRequest($otherOwner, $otherOutgoing->id, 'swap-api', $otherIncoming->id);
+        $this->assertSame(200, $this->finishRequest($independent)['status']);
+        DB::commit();
+
+        $swapResult = $this->finishRequest($swap);
+        $this->assertContains($swapResult['status'], $swapStatuses);
+        $this->assertSame($otherStatus, $this->finishRequest($other)['status']);
+        $this->assertSame(match ($operation) {
+            'delete-card' => 1,
+            'reconcile' => 4,
+            default => 2,
+        }, $owner->cards()->count());
+        $this->assertLessThanOrEqual(2, $owner->cards()->whereNull('archived_at')->count());
+        if ($swapResult['status'] === 200) {
+            $this->assertNull($incoming->refresh()->archived_at);
+        }
+        if ($operation === 'publish') {
+            $this->assertTrue($outgoing->refresh()->is_published);
+            $this->assertNotNull($outgoing->archived_at);
+        }
+        if ($operation === 'reconcile') {
+            $this->assertNotNull($excess->refresh()->archived_at);
+        }
+    }
+
+    public static function swapCompetitors(): array
+    {
+        return [
+            'archive' => ['archive-api', 200, [200, 409]],
+            'restore' => ['restore-api', 200, [200, 409]],
+            'deletion' => ['delete-card', 204, [200, 404]],
+            'creation' => ['create', 409, [200]],
+            'reconciliation' => ['reconcile', 200, [200]],
+            'publication' => ['publish', 200, [200]],
+        ];
+    }
+
+    public function test_overlapping_replacement_requests_cannot_overwrite_a_newer_selection(): void
+    {
+        $owner = User::factory()->create();
+        $this->grantCoverage($owner);
+        $cards = Card::factory()->for($owner)->count(2)->create();
+        $this->lockOwner($owner);
+        $first = $this->startRequest($owner, $cards[0]->id, 'retention-api');
+        $second = $this->startRequest($owner, $cards[1]->id, 'retention-api');
+        $this->waitForOwnerLock($first);
+        $this->waitForOwnerLock($second);
+        DB::commit();
+
+        $results = [$this->finishRequest($first), $this->finishRequest($second)];
+        usort($results, static fn (array $left, array $right): int => $left['status'] <=> $right['status']);
+        $this->assertSame([200, 409], array_column($results, 'status'));
+        $this->assertSame('retention_selection_conflict', $results[1]['body']['code']);
+        $this->assertSame(
+            $results[0]['body']['data']['selections'][0]['card_id'],
+            DB::table('card_retention_selections')->where('user_id', $owner->id)->value('card_id'),
+        );
+    }
+
+    #[DataProvider('retentionCompetitors')]
+    public function test_retention_replacement_serializes_with_card_changes(string $operation): void
+    {
+        $owner = User::factory()->create();
+        $this->grantCoverage($owner);
+        $selected = Card::factory()->for($owner)->create();
+        $incoming = Card::factory()->for($owner)->create(['archived_at' => now()]);
+        $this->lockOwner($owner);
+        $retention = $this->startRequest($owner, $selected->id, 'retention-api');
+        $change = $this->startRequest($owner, $selected->id, $operation, $incoming->id);
+        $this->waitForOwnerLock($retention);
+        $this->waitForOwnerLock($change);
+        DB::commit();
+
+        $outcome = $this->finishRequest($retention);
+        $this->assertContains($outcome['status'], [200, 422]);
+        $this->assertSame($operation === 'delete-card' ? 204 : 200, $this->finishRequest($change)['status']);
+        $this->assertSame(
+            $outcome['status'] === 200 && $operation !== 'delete-card' ? $selected->id : null,
+            DB::table('card_retention_selections')->where('user_id', $owner->id)->value('card_id'),
+        );
+    }
+
+    public static function retentionCompetitors(): array
+    {
+        return [['delete-card'], ['archive-api'], ['swap-api']];
+    }
+
+    public function test_waiting_replacement_cannot_recreate_a_cascaded_selection(): void
+    {
+        $owner = User::factory()->create();
+        $this->grantCoverage($owner);
+        $selected = Card::factory()->for($owner)->create();
+        $desired = Card::factory()->for($owner)->create();
+        app(CardAvailability::class)->saveSelection($owner, [$selected->id]);
+
+        $this->lockOwner($owner);
+        $retention = $this->startRequest($owner, $desired->id, 'retention-api', $selected->id);
+        $this->waitForOwnerLock($retention);
+        $selected->delete();
+        DB::commit();
+
+        $result = $this->finishRequest($retention);
+        $this->assertSame(409, $result['status']);
+        $this->assertSame('retention_selection_conflict', $result['body']['code']);
+        $this->assertDatabaseMissing('card_retention_selections', ['user_id' => $owner->id]);
+    }
+
+    #[DataProvider('expiryWindows')]
+    public function test_retention_request_waiting_across_expiry_loses_write_permission(string $window): void
+    {
+        $owner = User::factory()->create();
+        $card = Card::factory()->for($owner)->create();
+        $expiry = CarbonImmutable::now('UTC')->addSeconds(12);
+        $coverage = match ($window) {
+            'transition' => ['transition_starts_at' => $expiry->subDays(30), 'transition_expires_at' => $expiry],
+            'grace' => [
+                'coverage_starts_at' => $expiry->subDays(8),
+                'paid_through_at' => $expiry->subDays(7),
+                'failed_renewal_at' => $expiry->subDays(7),
+                'grace_until_at' => $expiry,
+            ],
+            default => ['coverage_starts_at' => $expiry->subDay(), 'paid_through_at' => $expiry],
+        };
+        $owner->accountEntitlement()->save((new AccountEntitlement)->forceFill($coverage));
+        $originalCard = $card->fresh()->getRawOriginal();
+        if ($window === 'grace') {
+            config(['entitlements.enforcement_enabled' => true]);
+            $this->assertTrue(app(CardAvailability::class)->retentionSelections($owner, CarbonImmutable::now('UTC'))['can_update']);
+        }
+
+        $this->lockOwner($owner);
+        $retention = $this->startRequest($owner, $card->id, 'retention-api');
+        $this->waitForOwnerLock($retention);
+        $this->assertTrue(CarbonImmutable::now('UTC') < $expiry);
+        // The lock wait is confirmed in PostgreSQL; release it only once the known boundary passes.
+        while (CarbonImmutable::now('UTC') < $expiry) {
+            usleep(20_000);
+        }
+        $this->assertGreaterThanOrEqual($expiry, CarbonImmutable::now('UTC'));
+        DB::commit();
+
+        $result = $this->finishRequest($retention);
+        $this->assertSame(403, $result['status']);
+        $this->assertSame('retention_selection_unavailable', $result['body']['code']);
+        $this->assertDatabaseMissing('card_retention_selections', ['user_id' => $owner->id]);
+        $this->assertSame($originalCard, $card->fresh()->getRawOriginal());
+    }
+
+    public static function expiryWindows(): array
+    {
+        return [['paid'], ['transition'], 'failed-renewal grace' => ['grace']];
+    }
+
+    public function test_retention_replacement_serializes_with_reconciliation_without_blocking_another_owner(): void
+    {
+        $owner = User::factory()->create();
+        $independentOwner = User::factory()->create();
+        $this->grantCoverage($owner);
+        $this->grantCoverage($independentOwner);
+        $published = Card::factory()->for($owner)->published()->count(9)->create();
+        $preferredDraft = Card::factory()->for($owner)->create(['is_published' => false]);
+        $excessDraft = Card::factory()->for($owner)->create(['is_published' => false, 'created_at' => now()->subDay()]);
+        $independentCard = Card::factory()->for($independentOwner)->create();
+        $independentOriginal = $independentCard->fresh()->getRawOriginal();
+        $replacementCard = $published->first();
+        DB::table('card_retention_selections')->insert(['user_id' => $owner->id, 'card_id' => $preferredDraft->id, 'slot' => 1]);
+
+        $this->lockOwner($owner);
+        $retention = $this->startRequest($owner, $replacementCard->id, 'retention-api', $preferredDraft->id);
+        $reconciliation = $this->startRequest($owner, $excessDraft->id, 'reconcile');
+        $this->waitForOwnerLock($retention);
+        $this->waitForOwnerLock($reconciliation);
+
+        $independent = $this->finishRequest($this->startRequest($independentOwner, $independentCard->id, 'retention-api'));
+        $this->assertSame(200, $independent['status']);
+        $this->assertSame([['slot' => 1, 'card_id' => $independentCard->id, 'eligible' => true]], $independent['body']['data']['selections']);
+        $this->assertSame([1 => $independentCard->id], DB::table('card_retention_selections')->where('user_id', $independentOwner->id)->pluck('card_id', 'slot')->all());
+        DB::commit();
+
+        $replaced = $this->finishRequest($retention);
+        $reconciled = $this->finishRequest($reconciliation);
+        $this->assertSame(200, $replaced['status']);
+        $this->assertSame([['slot' => 1, 'card_id' => $replacementCard->id, 'eligible' => true]], $replaced['body']['data']['selections']);
+        $this->assertSame(200, $reconciled['status']);
+        // The first writer archives the excess draft using the old preference; the second has no excess left.
+        $this->assertContains($reconciled['body']['archived'], [0, 1]);
+        $this->assertSame([1 => $replacementCard->id], DB::table('card_retention_selections')->where('user_id', $owner->id)->pluck('card_id', 'slot')->all());
+        $this->assertSame([1 => $independentCard->id], DB::table('card_retention_selections')->where('user_id', $independentOwner->id)->pluck('card_id', 'slot')->all());
+        $this->assertEqualsCanonicalizing([...$published->modelKeys(), $preferredDraft->id], $owner->cards()->whereNull('archived_at')->pluck('id')->all());
+        $this->assertSame([$excessDraft->id], $owner->cards()->whereNotNull('archived_at')->pluck('id')->all());
+        $this->assertEqualsCanonicalizing($published->modelKeys(), $owner->cards()->where('is_published', true)->pluck('id')->all());
+        $this->assertSame(1, $independentOwner->cards()->count());
+        $this->assertSame($independentOriginal, $independentCard->fresh()->getRawOriginal());
+    }
+
+    public function test_waiting_swap_and_retention_see_trusted_coverage_change(): void
+    {
+        $owner = User::factory()->create();
+        $coverage = $this->grantCoverage($owner);
+        $coverage->forceFill([
+            'transition_starts_at' => now()->subDay(),
+            'transition_expires_at' => now()->addDays(29),
+        ])->save();
+        $active = Card::factory()->for($owner)->count(3)->create();
+        $incoming = Card::factory()->for($owner)->create(['archived_at' => now()]);
+
+        $this->lockOwner($owner);
+        $swap = $this->startRequest($owner, $active[0]->id, 'swap-api', $incoming->id);
+        $retention = $this->startRequest($owner, $active[0]->id, 'retention-api');
+        $this->waitForOwnerLock($swap);
+        $this->waitForOwnerLock($retention);
+        $coverage->revoked_at = CarbonImmutable::now('UTC');
+        $coverage->save();
+        DB::commit();
+
+        $swapResult = $this->finishRequest($swap);
+        $this->assertSame(409, $swapResult['status']);
+        $this->assertSame('swap_capacity_exceeded', $swapResult['body']['code']);
+        $this->assertSame(200, $this->finishRequest($retention)['status']);
+        $this->assertSame(3, $owner->cards()->whereNull('archived_at')->count());
+        $this->assertNotNull($incoming->refresh()->archived_at);
+        $this->assertDatabaseHas('card_retention_selections', ['user_id' => $owner->id, 'card_id' => $active[0]->id]);
     }
 
     public function test_waiting_publication_change_preserves_the_pre_mutation_retention_order(): void
@@ -265,6 +603,30 @@ class CardQuotaConcurrencyTest extends TestCase
         $this->assertSame(0, $card->events()->count());
     }
 
+    public function test_filtered_listing_keeps_one_snapshot_when_an_archive_commits_during_the_read(): void
+    {
+        $owner = User::factory()->create();
+        $card = Card::factory()->for($owner)->published()->create();
+        $changed = false;
+        DB::listen(function (QueryExecuted $query) use ($owner, $card, &$changed): void {
+            if ($changed || ! str_contains($query->sql, 'as "page_cards"')) {
+                return;
+            }
+            $changed = true;
+            $worker = $this->startRequest($owner, $card->id, 'archive-api');
+            $this->assertSame(200, $this->finishRequest($worker)['status']);
+        });
+
+        $this->actingAs($owner)->getJson('/api/v1/cards?archive_state=active')->assertOk()
+            ->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.id', $card->id)
+            ->assertJsonPath('data.0.effective_archived', false)->assertJsonPath('data.0.archived_at', null);
+        $this->assertTrue($changed);
+        $this->getJson('/api/v1/cards?archive_state=active')->assertOk()
+            ->assertJsonPath('meta.total', 0)->assertJsonCount(0, 'data');
+        $this->getJson('/api/v1/cards?archive_state=archived')->assertOk()
+            ->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.effective_archived', true);
+    }
+
     private function grantCoverage(User $user): AccountEntitlement
     {
         $at = CarbonImmutable::now('UTC');
@@ -320,6 +682,14 @@ class CardQuotaConcurrencyTest extends TestCase
             [$path, $method, $payload] = match ($operation) {
                 'public-read' => ['/api/v1/public/cards/'.$target, 'GET', null],
                 'public-event' => ['/api/v1/public/cards/'.$target.'/events', 'POST', ['event_type' => 'view']],
+                'restore-api', 'restore-api-unlimited' => ['/api/v1/cards/'.$target.'/archive', 'DELETE', null],
+                'archive-api' => ['/api/v1/cards/'.$target.'/archive', 'PUT', null],
+                'swap-api' => ['/api/v1/cards/swap', 'POST', ['archive_card_id' => $target, 'restore_card_id' => $otherCardId]],
+                'retention-api' => ['/api/v1/me/retention-selections', 'PUT', [
+                    'expected_selections' => $otherCardId === '' ? [] : [['slot' => 1, 'card_id' => $otherCardId]],
+                    'selections' => [['slot' => 1, 'card_id' => $target]],
+                ]],
+                'delete-card' => ['/api/v1/cards/'.$target, 'DELETE', null],
                 'create' => ['/api/v1/cards', 'POST', ['slug' => $target, 'display_name' => 'Concurrent card']],
                 default => ['/api/v1/cards/'.$target, 'PATCH', ['is_published' => true]],
             };
@@ -341,12 +711,12 @@ class CardQuotaConcurrencyTest extends TestCase
             'DB_CONNECTION' => 'pgsql',
             'DB_URL' => '',
             'DB_DATABASE' => 'nought_one_test',
-            'ENTITLEMENT_ENFORCEMENT_ENABLED' => 'true',
+            'ENTITLEMENT_ENFORCEMENT_ENABLED' => $operation === 'restore-api-unlimited' ? 'false' : 'true',
             'CACHE_STORE' => 'array',
             'SESSION_DRIVER' => 'array',
             'QUEUE_CONNECTION' => 'sync',
             'MAIL_MAILER' => 'array',
-        ], timeout: 15);
+        ], timeout: 45);
         $this->workers[] = $worker;
         $worker->start();
 
@@ -357,7 +727,7 @@ class CardQuotaConcurrencyTest extends TestCase
     private function waitForOwnerLock(array $request): void
     {
         [$worker, $workerName] = $request;
-        $deadline = hrtime(true) + 5_000_000_000;
+        $deadline = hrtime(true) + 15_000_000_000;
         do {
             DB::selectOne('select pg_stat_clear_snapshot()');
             $waiting = DB::selectOne(

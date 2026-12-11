@@ -37,6 +37,28 @@ class WalletQrTest extends TestCase
         $this->getJson(self::PATH.'/'.$card->slug, $headers)->assertOk();
     }
 
+    public function test_swap_changes_wallet_destination_and_pass_availability(): void
+    {
+        $outgoing = Card::factory()->published()->create();
+        $incoming = Card::factory()->for($outgoing->user)->published()->create(['archived_at' => now()]);
+        $tokens = app(WalletQrToken::class);
+        $outgoingHeaders = ['X-Wallet-QR' => $tokens->encode($outgoing->id, $outgoing->slug)];
+        $incomingHeaders = ['X-Wallet-QR' => $tokens->encode($incoming->id, $incoming->slug)];
+        $this->getJson(self::PATH, $outgoingHeaders)->assertOk();
+        $this->getJson(self::PATH, $incomingHeaders)->assertNotFound();
+
+        $this->actingAs($outgoing->user, 'web')->postJson('/api/v1/cards/swap', [
+            'archive_card_id' => $outgoing->id, 'restore_card_id' => $incoming->id,
+        ])->assertOk();
+        $this->getJson(self::PATH.'/'.$outgoing->slug, $outgoingHeaders)->assertNotFound();
+        $this->getJson(self::PATH.'/'.$incoming->slug, $incomingHeaders)->assertOk();
+        $this->getJson(self::PATH, $incomingHeaders)->assertOk();
+        config(['wallet.apple.enabled' => true]);
+        $this->withSession(['auth_version' => 0])->withHeader('Origin', 'https://staging.nought.one')
+            ->postJson('/api/v1/cards/'.$outgoing->id.'/wallet/apple')->assertNotFound()
+            ->assertJsonPath('message', 'Card unavailable.');
+    }
+
     protected function setUp(): void
     {
         parent::setUp();

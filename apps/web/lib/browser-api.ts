@@ -2,9 +2,10 @@ export class ApiError extends Error {
   constructor(public status: number, message: string, public fields: Record<string, string[]> = {}, public retryAfter = 60, public code?: string) { super(message); }
 }
 
-export async function apiRequest<T>(origin: string, path: string, options: { method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'; data?: Record<string, unknown> | FormData; signal?: AbortSignal } = {}): Promise<T> {
+export async function apiRequest<T>(origin: string, path: string, options: { method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'; data?: Record<string, unknown> | FormData; signal?: AbortSignal; canDispatch?: () => boolean } = {}): Promise<T> {
   const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000);
   async function send(target: string, method = 'GET', token?: string) {
+    if (options.canDispatch?.() === false) throw new DOMException('Request context changed.', 'AbortError');
     try {
       return await fetch(`${origin}${target}`, {
         method, credentials: 'include', cache: 'no-store', signal,

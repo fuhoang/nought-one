@@ -16,24 +16,35 @@ use Closure;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
 class CardController extends Controller
 {
-    public function index(Request $request, CardAvailability $availability): AnonymousResourceCollection
+    public function index(Request $request, CardAvailability $availability): JsonResponse
     {
         Gate::authorize('viewAny', Card::class);
 
-        $request->validate(['page' => ['sometimes', 'integer', 'min:1']]);
+        // Validate the wire values; input trimming must not turn an invalid filter into a valid one.
+        parse_str((string) $request->server('QUERY_STRING', ''), $query);
+        $input = Validator::make($request->only('page') + array_intersect_key($query, ['archive_state' => true]), [
+            'page' => ['sometimes', 'integer', 'min:1'],
+            'archive_state' => ['sometimes', 'bail', 'required', 'string', 'in:all,active,archived'],
+        ])->validate();
 
-        $owner = $request->user();
-        $cards = $owner->cards()->latest()->orderByDesc('id')->paginate(15);
-        $availability->annotateOwnerCards($owner, $cards, CarbonImmutable::now('UTC'));
+        $cards = $availability->ownerCardPage(
+            $request->user(),
+            $input['archive_state'] ?? 'all',
+            (int) ($input['page'] ?? 1),
+            CarbonImmutable::now('UTC'),
+        );
+        if (isset($input['archive_state'])) {
+            $cards->appends('archive_state', $input['archive_state']);
+        }
 
-        return CardResource::collection($cards);
+        return CardResource::collection($cards)->response()->header('Cache-Control', 'private, no-store');
     }
 
     public function store(StoreCardRequest $request, CardCapacity $capacity, CardAvailability $availability): JsonResponse

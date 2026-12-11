@@ -36,7 +36,7 @@ function count(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-async function getEntitlements(origin: string, signal: AbortSignal): Promise<AccountEntitlements> {
+export async function getEntitlements(origin: string, signal: AbortSignal): Promise<AccountEntitlements> {
   const response = await apiRequest<unknown>(origin, '/api/v1/me/entitlements', { signal });
   if (object(response) && object(response.data)) {
     const { plan, enforcement_enabled, cards, transition, features } = response.data;

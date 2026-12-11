@@ -203,3 +203,29 @@ body {
 .wallet-badge { display: inline-flex; padding: 4px; border: 0; background: transparent; cursor: pointer; }
 .wallet-badge img { display: block; width: auto; height: 40px; }
 .wallet-badge:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
+.dashboard-filters, .dashboard-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.dashboard-filters { margin-bottom: 16px; }
+.dashboard-card-actions { margin-top: 12px; }
+.dashboard-card-actions .field-hint { flex-basis: 100%; }
+.dashboard-card-actions button, .swap-card-dialog :is(h2,p,legend,.swap-candidate span) { overflow-wrap: anywhere; }
+.swap-card-dialog { max-width: 540px; }
+.swap-candidates { min-width: 0; max-height: min(35dvh, 250px); overflow-y: auto; border: 1px solid #deded9; padding: 6px 10px; margin: 16px 0; }
+.swap-candidate { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 8px 4px; }
+.swap-candidate + .swap-candidate { border-top: 1px solid #eee; }
+.swap-candidate:focus-within { outline: 2px solid #171717; outline-offset: -2px; }
+.swap-card-dialog .editor-actions { margin-top: 16px; }
+
+.retention-main { max-width: 880px; }
+.retention-main > * + *, .retention-slot > * + *, .retention-candidates > * + * { margin-top: 16px; }
+.retention-main p, .retention-card-list { overflow-wrap: anywhere; }
+.retention-explanation { border: 1px solid #deded9; padding: 16px; }
+.retention-explanation summary { cursor: pointer; min-height: 44px; align-content: center; }
+.retention-explanation p { margin-top: 8px; }
+.retention-slots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.retention-slot { margin: 0; min-width: 0; }
+.retention-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.retention-main .button { min-height: 44px; white-space: normal; }
+.retention-card-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 0; border-top: 1px solid #deded9; }
+.retention-card-list li > div { min-width: 0; }
+@media (max-width: 600px) { .retention-slots { grid-template-columns: 1fr; } }

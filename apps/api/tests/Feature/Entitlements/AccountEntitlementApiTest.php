@@ -143,7 +143,7 @@ class AccountEntitlementApiTest extends TestCase
         $list = $this->getJson('/api/v1/cards')->assertOk();
         $queries = DB::getQueryLog();
         DB::disableQueryLog();
-        $this->assertCount(3, $queries); // Pagination count, page query, and one owner snapshot.
+        $this->assertCount(1, $queries); // Count, page and owner availability share one PostgreSQL snapshot.
         $cards = collect($list->json('data'))->keyBy('id');
         $this->assertFalse($cards[$first->id]['effective_archived']);
         $this->assertFalse($cards[$selectedDraft->id]['effective_archived']);
