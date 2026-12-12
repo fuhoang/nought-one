@@ -38,15 +38,18 @@ test('dashboard links to owner analytics including unpublished history with acce
 });
 
 test('empty analytics shows zeros and useful guidance', async ({ page, session }) => {
+  if (process.env.ENTITLEMENT_ENFORCEMENT_ENABLED !== 'true') setFixtureCoverage(session.card, 'pro');
   await open(page, session);
   await expect(page.getByRole('heading', { name: 'No activity yet.' })).toBeVisible();
   await expect(page.locator('.analytics-totals dd')).toHaveText(['0', '0']);
   await expect(page.locator('tbody tr')).toHaveCount(7);
   await expect(page.getByText(/Share your public card to get started/)).toBeVisible();
   await expect(page.getByRole('radio', { name: 'Last 90 days' })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Individual link performance' })).toHaveCount(0);
 });
 
 test('Pro analytics shows retained history and attributed clicks, then falls back after downgrade', async ({ page, session }, testInfo) => {
+  test.skip(process.env.ENTITLEMENT_ENFORCEMENT_ENABLED !== 'true', 'Requires the isolated enforcement-enabled API.');
   await seedActivity(session);
   setFixtureCoverage(session.card, 'pro');
   await page.context().route('https://example.com/', route => route.fulfill({ body: 'Fixture destination' }));
