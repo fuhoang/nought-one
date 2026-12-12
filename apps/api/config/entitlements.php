@@ -34,11 +34,9 @@ return [
         PlanId::Pro->value => [
             'creation_limit' => 10,
             'non_archived_limit' => 10,
-            'templates' => [...CardAppearance::TEMPLATES, 'editorial', 'signature'],
+            'templates' => [...CardAppearance::TEMPLATES, ...CardAppearance::PREMIUM_TEMPLATES],
             'analytics_days' => [7, 30, 90],
             'planned_features' => [
-                'premium_templates',
-                'custom_accent',
                 'custom_qr_colors',
                 'company_logo_in_qr',
                 'extended_analytics',

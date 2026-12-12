@@ -1,7 +1,7 @@
 'use client';
 import type { Card, ProfileDraft } from '@/lib/cards';
 import type { Appearance } from '@/lib/card-appearance';
-import { safeWebsite } from '@/lib/card-appearance';
+import { appearanceAttributes, safeWebsite } from '@/lib/card-appearance';
 import { ProfileContent } from '../public-card/profile-content';
 import { CardImage } from '../public-card/card-image';
 import { PrivateCardImage } from './private-card-image';
@@ -12,7 +12,7 @@ export function CardPreview({ hideBranding, card, draft, appearance, dirty, orig
     <h2 id="preview-heading" tabIndex={-1}>Live preview</h2>
     <p className="field-hint">{dirty ? 'Preview — unsaved changes' : 'Preview — saved card'}. Links and images reflect saved changes. Preview actions are unavailable.</p>
     <button type="button" className="button button-secondary preview-jump" onClick={() => document.getElementById('appearance-heading')?.focus()}>Back to appearance</button>
-    <div className="public-card-shell card-preview" data-template={appearance.template_key} data-mode={appearance.theme_settings.mode} data-accent={appearance.theme_settings.accent}>
+    <div className="public-card-shell card-preview" {...appearanceAttributes(appearance)}>
       {!hideBranding && <div className="card-brand"><span className="brand-mark" aria-hidden="true">0<span>1</span></span><span>nought.one</span></div>}
       <article className="profile-sheet" aria-label="Card preview">
         <ProfileContent card={profile} preview images={<>{(['avatar', 'logo'] as const).map(type => {

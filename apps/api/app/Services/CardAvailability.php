@@ -56,6 +56,7 @@ final class CardAvailability
         $coverage = $this->snapshotCoverage($card->coverage_snapshot);
         $retained = $this->snapshotRetained($card->retention_snapshot, $coverage, $at);
         $card->can_remove_promotional_branding = $this->entitlements->canRemovePromotionalBranding($coverage, $at);
+        $card->can_use_premium_appearance = $this->entitlements->hasEnforcedProAccess($coverage, $at);
         unset($card->coverage_snapshot, $card->retention_snapshot);
 
         return $retained === null || in_array($card->id, $retained, true) ? $card : null;
@@ -110,8 +111,10 @@ final class CardAvailability
         $snapshot = $this->entitlements->enforcementEnabled() ? $this->ownerSnapshot($owner, $at) : null;
         $retained = $snapshot['retained_ids'] ?? null;
         $canRemoveBranding = $this->entitlements->canRemovePromotionalBranding($snapshot['coverage'] ?? null, $at);
+        $canUsePremiumAppearance = $this->entitlements->hasEnforcedProAccess($snapshot['coverage'] ?? null, $at);
         foreach ($cards as $card) {
             $card->can_remove_promotional_branding = $canRemoveBranding;
+            $card->can_use_premium_appearance = $canUsePremiumAppearance;
             $card->effective_archived = $card->archived_at !== null
                 || ($retained !== null && ! in_array($card->id, $retained, true));
         }
@@ -164,8 +167,10 @@ final class CardAvailability
         $snapshot = $snapshots->firstWhere('allowance', '===', $allowance);
         $attributes = json_decode($snapshot->cards ?? '[]', true, flags: JSON_THROW_ON_ERROR);
         $canRemoveBranding = $this->entitlements->canRemovePromotionalBranding($coverage, $at);
+        $canUsePremiumAppearance = $this->entitlements->hasEnforcedProAccess($coverage, $at);
         foreach ($attributes as &$card) {
             $card['can_remove_promotional_branding'] = $canRemoveBranding;
+            $card['can_use_premium_appearance'] = $canUsePremiumAppearance;
             // JSON aggregation decodes the JSONB value; Eloquent's cast expects raw JSON.
             $card['theme_settings'] = $card['theme_settings'] === null ? null : json_encode($card['theme_settings'], JSON_THROW_ON_ERROR);
         }
@@ -324,6 +329,7 @@ final class CardAvailability
     {
         $card->refresh();
         $card->can_remove_promotional_branding = $this->entitlements->canRemovePromotionalBranding($coverage, $at);
+        $card->can_use_premium_appearance = $this->entitlements->hasEnforcedProAccess($coverage, $at);
         // Reconciliation has already materialized the effective state under the owner lock.
         $card->effective_archived = $card->archived_at !== null;
 
