@@ -97,7 +97,8 @@ class AccountEntitlementApiTest extends TestCase
                 'transition expiry' => $boundary->toISOString(),
                 default => null,
             })
-            ->assertJsonMissingPath('data.features.premium_templates')
+            ->assertJsonPath('data.features.premium_templates', $plan === 'pro')
+            ->assertJsonPath('data.features.custom_accent', $plan === 'pro')
             ->assertJsonMissingPath('data.features.extended_analytics')
             ->assertJsonMissingPath('data.paid_through_at');
         $this->assertSame($count, $user->cards()->whereNull('archived_at')->count());

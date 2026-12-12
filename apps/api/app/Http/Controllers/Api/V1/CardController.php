@@ -6,11 +6,14 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreCardRequest;
 use App\Http\Requests\UpdateCardRequest;
 use App\Http\Resources\CardResource;
+use App\Models\AccountEntitlement;
 use App\Models\Card;
 use App\Models\User;
 use App\Services\CardAssetService;
 use App\Services\CardAvailability;
 use App\Services\CardCapacity;
+use App\Services\Entitlements;
+use App\Support\CardAppearance;
 use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -63,11 +66,12 @@ class CardController extends Controller
         return new CardResource($card->load(['links', 'assets']));
     }
 
-    public function update(UpdateCardRequest $request, Card $card, CardAvailability $availability): CardResource
+    public function update(UpdateCardRequest $request, Card $card, CardAvailability $availability, Entitlements $entitlements): CardResource
     {
-        $card = $this->persistCard(fn (): Card => $availability->mutate($request->user(), function (User $owner) use ($card, $request): Card {
+        $card = $this->persistCard(fn (): Card => $availability->mutate($request->user(), function (User $owner, ?AccountEntitlement $coverage, CarbonImmutable $at) use ($card, $request, $entitlements): Card {
             $current = $owner->cards()->findOrFail($card->getKey());
-            $current->fill($request->validated())->save();
+            $premium = $entitlements->hasEnforcedProAccess($coverage, $at);
+            $current->fill(CardAppearance::forWrite($request->validated(), $premium, $current))->save();
 
             return $current;
         }));

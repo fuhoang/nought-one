@@ -229,3 +229,105 @@ body {
 .retention-card-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 0; border-top: 1px solid #deded9; }
 .retention-card-list li > div { min-width: 0; }
 @media (max-width: 600px) { .retention-slots { grid-template-columns: 1fr; } }
+
+.profile-details { display: contents; }
+
+.public-card-shell[data-accent="custom"] .button-primary {
+  border-color: var(--card-ink);
+}
+.public-card-shell[data-accent="custom"] .button-primary:hover {
+  background: var(--card-accent);
+  text-decoration: underline;
+}
+
+.public-card-shell:is([data-template="editorial"], [data-template="signature"]) .profile-index {
+  display: none;
+}
+
+[data-template="editorial"] .profile-sheet {
+  max-width: 760px;
+  padding: clamp(20px, 6cqi, 56px);
+  border-top: 6px solid var(--card-accent);
+}
+[data-template="editorial"] .profile-topline {
+  margin-bottom: 28px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--card-rule, #e8e8e4);
+}
+[data-template="editorial"] .profile-name {
+  font-family: Georgia, serif;
+  font-size: clamp(38px, 8cqi, 76px);
+  letter-spacing: -.045em;
+}
+[data-template="editorial"] .portrait-row {
+  align-items: center;
+  justify-content: flex-start;
+  gap: 16px;
+  margin: 0 0 24px;
+}
+[data-template="editorial"] .card-avatar {
+  border-radius: 3px;
+}
+
+[data-template="signature"] .profile-sheet {
+  max-width: 650px;
+  padding: clamp(18px, 5cqi, 36px);
+  border-radius: 24px;
+}
+[data-template="signature"] .profile-identity {
+  padding: clamp(16px, 4cqi, 30px);
+  border: 1px solid var(--card-border, #deded9);
+  border-inline-start: 5px solid var(--card-accent);
+  border-radius: 14px;
+  background: var(--card-hover-surface, #f5f5f2);
+}
+[data-template="signature"] .portrait-row {
+  justify-content: flex-start;
+  align-items: flex-end;
+  gap: 12px;
+  margin: 0 0 18px;
+}
+[data-template="signature"] .card-avatar {
+  width: 84px;
+  height: 84px;
+  border-radius: 20px;
+}
+[data-template="signature"] .profile-name { font-weight: 650; }
+[data-template="signature"] :is(.contact-section, .links-section) {
+  border: 1px solid var(--card-border, #deded9);
+  border-radius: 12px;
+  padding: 16px;
+}
+@container public-card (min-width: 540px) {
+  [data-template="editorial"] .profile-identity,
+  [data-template="signature"] .profile-identity {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 24px;
+  }
+  [data-template="editorial"] .profile-details,
+  [data-template="signature"] .profile-details { display: block; }
+  [data-template="editorial"] .portrait-row {
+    grid-column: 2;
+    grid-row: 1;
+    flex-direction: column;
+    align-items: flex-end;
+    margin: 0;
+  }
+  [data-template="editorial"] .card-avatar { width: 144px; height: 168px; }
+  [data-template="signature"] .profile-identity { grid-template-columns: auto minmax(0, 1fr); }
+  [data-template="signature"] .portrait-row {
+    flex-direction: column;
+    align-items: center;
+    margin: 0;
+  }
+}
+
+.custom-accent-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+.custom-accent-control input[type="color"] { min-width: 44px; min-height: 44px; }

@@ -20,10 +20,12 @@ export function ProfileContent({ card, actions, preview = false, images }: { car
     <div className="profile-topline"><span className="eyebrow">DIGITAL BUSINESS CARD</span><span className="profile-index" aria-hidden="true">01 /</span></div>
     <div className="profile-identity">
       <div className="portrait-row">{images ?? <><CardImage key={avatar?.url || 'initials'} src={avatar?.url} name={card.display_name} kind="avatar" /><CardImage key={logo?.url || 'no-logo'} src={logo?.url} name={card.company || card.display_name} kind="logo" /></>}</div>
-      <Heading className="profile-name">{card.display_name || 'Your name'}</Heading>
-      {(card.job_title || card.company) && <p className="profile-role">{card.job_title}{card.job_title && card.company && <span className="role-separator"> / </span>}{card.company && <span className="profile-company">{card.company}</span>}</p>}
-      {card.location && <p className="profile-location"><span aria-hidden="true">↳</span> {card.location}</p>}
-      {card.bio && <p className="profile-bio">{card.bio}</p>}
+      <div className="profile-details">
+        <Heading className="profile-name">{card.display_name || 'Your name'}</Heading>
+        {(card.job_title || card.company) && <p className="profile-role">{card.job_title}{card.job_title && card.company && <span className="role-separator"> / </span>}{card.company && <span className="profile-company">{card.company}</span>}</p>}
+        {card.location && <p className="profile-location"><span aria-hidden="true">↳</span> {card.location}</p>}
+        {card.bio && <p className="profile-bio">{card.bio}</p>}
+      </div>
     </div>
     {actions}
     {(email || phone || website) && <section className="contact-section" aria-labelledby={`${prefix}contact-heading`}>

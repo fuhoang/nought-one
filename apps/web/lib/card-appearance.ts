@@ -1,12 +1,24 @@
+import type { CSSProperties } from 'react';
+
 export const templates = [
   { key: 'minimal', label: 'Minimal', description: 'The original. Quiet details and generous space.' },
   { key: 'centered', label: 'Centered', description: 'A balanced introduction with a centered portrait.' },
   { key: 'compact', label: 'Compact', description: 'A concise header with your details close at hand.' },
+  { key: 'editorial', label: 'Editorial', description: 'A spacious, type-led layout with a portrait column.' },
+  { key: 'signature', label: 'Signature', description: 'A framed identity panel and a prominent portrait.' },
 ] as const;
 export const accents = ['neutral', 'slate', 'forest', 'navy'] as const;
 export type TemplateKey = typeof templates[number]['key'];
-export type ThemeSettings = { mode: 'light' | 'dark'; accent: typeof accents[number] };
+export type ThemeSettings = { mode: 'light' | 'dark'; accent: typeof accents[number] | `#${string}` };
 export type Appearance = { template_key: TemplateKey; theme_settings: ThemeSettings };
+
+export function isPremiumTemplate(key: TemplateKey) {
+  return key === 'editorial' || key === 'signature';
+}
+
+export function isCustomAccent(value: unknown): value is `#${string}` {
+  return typeof value === 'string' && value.length === 7 && /^#[0-9a-f]{6}$/i.test(value);
+}
 
 // Treat missing, older and unsupported API values as the original appearance.
 export function appearanceOf(card?: { template_key?: unknown; theme_settings?: unknown } | null): Appearance {
@@ -16,9 +28,38 @@ export function appearanceOf(card?: { template_key?: unknown; theme_settings?: u
     template_key: templates.some(item => item.key === card?.template_key) ? card!.template_key as TemplateKey : 'minimal',
     theme_settings: {
       mode: theme.mode === 'dark' ? 'dark' : 'light',
-      accent: accents.includes(theme.accent as ThemeSettings['accent']) ? theme.accent as ThemeSettings['accent'] : 'neutral',
+      accent: isCustomAccent(theme.accent) ? theme.accent.toUpperCase() as `#${string}`
+        : accents.includes(theme.accent as typeof accents[number]) ? theme.accent as typeof accents[number] : 'neutral',
     },
   };
+}
+
+export function effectivePreview(appearance: Appearance, canUsePremium: boolean): Appearance {
+  if (canUsePremium) return appearance;
+  return {
+    template_key: isPremiumTemplate(appearance.template_key) ? 'minimal' : appearance.template_key,
+    theme_settings: {
+      ...appearance.theme_settings,
+      accent: isCustomAccent(appearance.theme_settings.accent) ? 'neutral' : appearance.theme_settings.accent,
+    },
+  };
+}
+
+export function appearanceAttributes({ template_key, theme_settings }: Appearance) {
+  const { mode, accent } = theme_settings;
+  const custom = isCustomAccent(accent);
+  let style: CSSProperties | undefined;
+  if (custom) {
+    const channels = [1, 3, 5].map(offset => {
+      const srgb = parseInt(accent.slice(offset, offset + 2), 16) / 255;
+      return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+    });
+    const luminance = 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+    // Choose the higher contrast against the exact button fill (at least 4.5:1).
+    const foreground = (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? '#000' : '#fff';
+    style = { '--card-accent': accent, '--card-accent-text': foreground } as CSSProperties;
+  }
+  return { 'data-template': template_key, 'data-mode': mode, 'data-accent': custom ? 'custom' : accent, style };
 }
 
 export type EditorAppearance = Appearance & { remove_promotional_branding: boolean };
