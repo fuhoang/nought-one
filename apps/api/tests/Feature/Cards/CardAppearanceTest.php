@@ -105,7 +105,10 @@ class CardAppearanceTest extends TestCase
         }
 
         $card = Card::factory()->for($owner)->published()->create([
-            'template_key' => 'editorial', 'theme_settings' => ['mode' => 'dark', 'accent' => '#246B8A'],
+            'template_key' => 'editorial', 'theme_settings' => [
+                'mode' => 'dark', 'accent' => '#246B8A',
+                'qr' => ['foreground' => '#123456', 'background' => '#FFFFFF', 'include_logo' => true],
+            ],
         ]);
         $ownerPath = '/api/v1/cards/'.$card->id;
         $publicPath = '/api/v1/public/cards/'.$card->slug;
@@ -113,19 +116,28 @@ class CardAppearanceTest extends TestCase
             ->assertJsonPath('data.can_use_premium_appearance', $eligible)
             ->assertJsonPath('data.template_key', 'editorial')
             ->assertJsonPath('data.theme_settings.accent', '#246B8A')
+            ->assertJsonMissingPath('data.theme_settings.qr')
+            ->assertJsonPath('data.qr_settings.foreground', '#123456')
+            ->assertJsonPath('data.effective_qr_settings.foreground', $eligible ? '#123456' : '#000000')
             ->assertJsonPath('data.effective_appearance.template_key', $eligible ? 'editorial' : 'minimal');
         $this->getJson($publicPath)->assertOk()
             ->assertJsonPath('data.template_key', $eligible ? 'editorial' : 'minimal')
             ->assertJsonPath('data.theme_settings.mode', 'dark')
             ->assertJsonPath('data.theme_settings.accent', $eligible ? '#246B8A' : 'neutral')
+            ->assertJsonPath('data.qr_settings.include_logo', $eligible)
+            ->assertJsonPath('data.qr_settings.foreground', $eligible ? '#123456' : '#000000')
             ->assertJsonMissingPath('data.effective_appearance');
 
-        $change = ['template_key' => 'signature', 'theme_settings' => ['mode' => 'light', 'accent' => '#aBcDeF']];
+        $change = [
+            'template_key' => 'signature', 'theme_settings' => ['mode' => 'light', 'accent' => '#aBcDeF'],
+            'qr_settings' => ['foreground' => '#182a42', 'background' => '#ffffff', 'include_logo' => false],
+        ];
         $create = $this->postJson('/api/v1/cards', ['slug' => 'premium-card', 'display_name' => 'Alex', ...$change]);
         $write = $this->patchJson($ownerPath, $change);
         if ($eligible) {
             $create->assertCreated()->assertJsonPath('data.effective_appearance.theme_settings.accent', '#ABCDEF');
-            $write->assertOk()->assertJsonPath('data.theme_settings.accent', '#ABCDEF');
+            $write->assertOk()->assertJsonPath('data.theme_settings.accent', '#ABCDEF')
+                ->assertJsonPath('data.qr_settings.foreground', '#182A42');
             $this->getJson($publicPath)->assertOk()->assertJsonPath('data.template_key', 'signature');
             $this->putJson($ownerPath.'/archive')->assertOk()->assertJsonPath('data.template_key', 'signature');
             $this->getJson($publicPath)->assertNotFound();
@@ -136,6 +148,8 @@ class CardAppearanceTest extends TestCase
         } else {
             $create->assertUnprocessable()->assertJsonValidationErrors(['template_key', 'theme_settings.accent']);
             $write->assertUnprocessable()->assertJsonValidationErrors(['template_key', 'theme_settings.accent']);
+            $this->patchJson($ownerPath, ['qr_settings' => $change['qr_settings']])
+                ->assertUnprocessable()->assertJsonValidationErrors('qr_settings');
             $this->patchJson($ownerPath, ['bio' => 'Unrelated edit'])->assertOk();
             $this->assertSame('editorial', $card->refresh()->template_key);
             $this->assertSame('#246B8A', $card->theme_settings['accent']);
@@ -147,8 +161,37 @@ class CardAppearanceTest extends TestCase
             ]));
             $this->getJson($publicPath)->assertOk()
                 ->assertJsonPath('data.template_key', 'editorial')
+                ->assertJsonPath('data.qr_settings.foreground', '#123456')
                 ->assertJsonPath('data.theme_settings.accent', '#246B8A');
         }
+    }
+
+    public function test_qr_validation_and_owner_isolation_preserve_existing_preferences(): void
+    {
+        $saved = ['foreground' => '#123456', 'background' => '#FFFFFF', 'include_logo' => true];
+        $card = Card::factory()->published()->create(['theme_settings' => ['qr' => $saved]]);
+        $path = '/api/v1/cards/'.$card->id;
+        $payload = ['qr_settings' => $saved];
+        $this->patchJson($path, $payload)->assertUnauthorized();
+        $this->actingAs(User::factory()->create())->patchJson($path, $payload)->assertNotFound();
+        $this->actingAs($card->user);
+
+        foreach ([
+            ['foreground' => '#fff'],
+            ['foreground' => ' #123456'],
+            ['foreground' => 'var(--foreground)'],
+            ['foreground' => '#FFFFFF', 'background' => '#000000'],
+            ['foreground' => '#999999'],
+            ['include_logo' => 'true'],
+            ['logo_url' => 'https://example.com/logo.png'],
+        ] as $invalid) {
+            $this->patchJson($path, ['qr_settings' => [...$saved, ...$invalid]])->assertUnprocessable();
+        }
+
+        $this->patchJson($path, ['theme_settings' => null])->assertOk()
+            ->assertJsonPath('data.theme_settings', null)
+            ->assertJsonPath('data.qr_settings', $saved)
+            ->assertJsonPath('data.effective_qr_settings.include_logo', false);
     }
 
     public static function premiumCoverage(): iterable

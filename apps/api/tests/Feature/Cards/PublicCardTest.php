@@ -30,6 +30,7 @@ class PublicCardTest extends TestCase
                 'website' => 'https://example.com', 'location' => 'London',
                 'template_key' => 'minimal',
                 'theme_settings' => ['mode' => 'light', 'accent' => 'neutral'],
+                'qr_settings' => ['foreground' => '#000000', 'background' => '#FFFFFF', 'include_logo' => false],
                 'links' => [],
                 'assets' => [],
             ],

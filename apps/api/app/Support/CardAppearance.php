@@ -70,6 +70,6 @@ final class CardAppearance
             throw ValidationException::withMessages($errors);
         }
 
-        return $attributes;
+        return CardQr::forWrite($attributes, $premium, $current);
     }
 }

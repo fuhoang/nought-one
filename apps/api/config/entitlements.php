@@ -37,8 +37,6 @@ return [
             'templates' => [...CardAppearance::TEMPLATES, ...CardAppearance::PREMIUM_TEMPLATES],
             'analytics_days' => [7, 30, 90],
             'planned_features' => [
-                'custom_qr_colors',
-                'company_logo_in_qr',
                 'extended_analytics',
                 'individual_link_performance',
             ],

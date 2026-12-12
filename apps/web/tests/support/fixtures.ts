@@ -1,6 +1,7 @@
 import { test as base, expect, request, type APIRequestContext } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import type { QrSettings } from '../../lib/qr-settings';
 
 export type CardFixture = { id: string; slug: string; display_name: string };
 export type Session = { email: string; password: string; api: APIRequestContext; card: CardFixture; mutate: (method: string, path: string, data?: Record<string, unknown>, multipart?: Record<string, string | { name: string; mimeType: string; buffer: Buffer }>) => Promise<import('@playwright/test').APIResponse> };
@@ -36,6 +37,15 @@ export function setFixtureCoverage(card: CardFixture, coverage: 'pro' | 'expired
         ]));
     });
   `, coverage);
+}
+
+export function setFixtureQrSettings(card: CardFixture, settings: QrSettings): void {
+  runCardFixture(card, String.raw`
+    $card->forceFill(['theme_settings' => [
+        ...($card->theme_settings ?? []),
+        'qr' => json_decode($argv[3], true, flags: JSON_THROW_ON_ERROR),
+    ]])->save();
+  `, JSON.stringify(settings));
 }
 
 function runCardFixture(card: CardFixture, operation: string, value: string): void {

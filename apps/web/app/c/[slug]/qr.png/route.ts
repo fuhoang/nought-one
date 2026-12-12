@@ -1,12 +1,15 @@
 import { fetchPublicCard } from '@/lib/public-card';
 import { createCardQr } from '@/lib/qr';
+import { fetchQrLogo } from '@/lib/qr-logo';
 import { noStoreHeaders } from '@/lib/site-config';
 
 export async function GET(_request: Request, { params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
   try {
-    if (!await fetchPublicCard(slug)) return new Response('This card is unavailable.', { status: 404, headers: noStoreHeaders });
-    return new Response(new Uint8Array(await createCardQr(slug)), { headers: {
+    const card = await fetchPublicCard(slug);
+    if (!card) return new Response('This card is unavailable.', { status: 404, headers: noStoreHeaders });
+    const logo = await fetchQrLogo(card);
+    return new Response(new Uint8Array(await createCardQr(card.slug, card.qr_settings, logo)), { headers: {
       ...noStoreHeaders, 'Content-Type': 'image/png', 'Content-Disposition': `inline; filename="${slug}-qr.png"`,
     } });
   } catch {

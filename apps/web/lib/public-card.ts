@@ -6,6 +6,7 @@ import { requestPublicCard } from './public-card-request';
 export type { CardProfile as PublicCard } from './card-profile';
 import type { CardProfile as PublicCard } from './card-profile';
 import { appearanceOf } from './card-appearance';
+import { qrSettingsOf } from './qr-settings';
 
 export class CardApiError extends Error {
   constructor() { super('The card service is temporarily unavailable.'); }
@@ -49,6 +50,7 @@ export function parsePublicCard(value: unknown, slug: string): PublicCard {
   return {
     show_promotional_branding: value.show_promotional_branding !== false,
     slug, display_name: value.display_name, ...appearanceOf(value),
+    qr_settings: qrSettingsOf(value.qr_settings),
     job_title: optional.job_title, company: optional.company, bio: optional.bio,
     phone: optional.phone, email: optional.email, location: optional.location,
     website: httpUrl(optional.website) ? optional.website : null, links, assets,

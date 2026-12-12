@@ -193,13 +193,14 @@ export function CardEditor({ origin, site, id, locked, authority, onUnauthorized
     if (!card || !operation) return;
     setFields({});
     try {
-      const { remove_promotional_branding, template_key, theme_settings } = appearance;
+      const { remove_promotional_branding, template_key, theme_settings, qr_settings } = appearance;
       const brandingChanged = canRemoveBranding && remove_promotional_branding !== savedAppearance.remove_promotional_branding;
       const themeChanged = theme_settings.mode !== savedAppearance.theme_settings.mode || theme_settings.accent !== savedAppearance.theme_settings.accent;
       const { data } = await apiRequest<{ data: Card }>(origin, `/api/v1/cards/${card.id}`, {
         method: 'PATCH', data: {
           ...(template_key !== savedAppearance.template_key ? { template_key } : {}),
           ...(themeChanged ? { theme_settings } : {}),
+          ...(JSON.stringify(qr_settings) !== JSON.stringify(savedAppearance.qr_settings) ? { qr_settings } : {}),
           ...(brandingChanged ? { remove_promotional_branding } : {}),
         },
         canDispatch: operation.isCurrent,
@@ -273,7 +274,7 @@ export function CardEditor({ origin, site, id, locked, authority, onUnauthorized
           {entitlement.status === 'error' && <p role="status" className="field-hint">Card allowance is temporarily unavailable.</p>}
           <button className="button button-secondary" type="button" disabled={entitlement.status === 'loading'} onClick={refreshEntitlements}>{entitlement.status === 'loading' ? 'Checking allowance…' : 'Check card allowance again'}</button>
         </>}
-        {card && <><AppearanceEditor showPremium={card.appearance_enforcement_enabled === true} canUsePremium={canUsePremium} canRemoveBranding={canRemoveBranding} draft={appearance} saved={savedAppearance} onChange={setAppearance} onSave={saveAppearance} disabled={busy || locked} fields={fields} /><LinksEditor onChange={updateLinks} origin={origin} cardId={card.id} initial={card.links} confirm={confirm} onUnauthorized={onUnauthorized} authority={authority} markDirty={markDirty} disabled={busy || locked} />
+        {card && <><AppearanceEditor showPremium={card.appearance_enforcement_enabled === true} supportsQrBranding={card.qr_settings !== undefined} canUsePremium={canUsePremium} canRemoveBranding={canRemoveBranding} draft={appearance} saved={savedAppearance} onChange={setAppearance} onSave={saveAppearance} disabled={busy || locked} fields={fields} /><LinksEditor onChange={updateLinks} origin={origin} cardId={card.id} initial={card.links} confirm={confirm} onUnauthorized={onUnauthorized} authority={authority} markDirty={markDirty} disabled={busy || locked} />
           <AssetsEditor onChange={updateAssets} origin={origin} cardId={card.id} initial={card.assets} markDirty={markDirty} confirm={confirm} onUnauthorized={onUnauthorized} authority={authority} disabled={busy || locked} /></>}
         </div>{card && <CardPreview hideBranding={canRemoveBranding && appearance.remove_promotional_branding} card={card} draft={draft} appearance={effectivePreview(appearance, canUsePremium)} dirty={profileDirty || appearanceDirty} origin={origin} assetVersion={assetVersion} onUnauthorized={onUnauthorized} />}</div>
       </>}
