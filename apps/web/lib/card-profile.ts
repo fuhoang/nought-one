@@ -16,6 +16,6 @@ export type CardProfile = {
   show_promotional_branding?: boolean;
   theme_settings?: ThemeSettings | null;
   qr_settings?: QrSettings;
-  links: { type: string; label: string; url: string }[];
+  links: { id?: string; type: string; label: string; url: string }[];
   assets: { type: 'avatar' | 'logo'; url: string }[];
 };

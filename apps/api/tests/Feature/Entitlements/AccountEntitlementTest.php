@@ -139,7 +139,7 @@ class AccountEntitlementTest extends TestCase
         $this->assertSame(['minimal', 'centered', 'compact'], $free['templates']);
         $this->assertSame([7, 30], $free['analytics_days']);
         $this->assertSame([7, 30, 90], $pro['analytics_days']);
-        $this->assertNotEmpty($pro['planned_features']);
+        $this->assertSame([], $pro['planned_features']);
         $this->assertSame([], array_intersect($pro['planned_features'], $resolver->implementedFeatures()));
         $this->assertFalse($resolver->enforcementEnabled());
     }

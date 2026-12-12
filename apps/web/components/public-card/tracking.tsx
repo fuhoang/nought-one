@@ -14,8 +14,8 @@ export function PublicCardTracking({ origin, slug }: { origin: string; slug: str
     function activate(event: MouseEvent) {
       if (event.defaultPrevented || (event.type === 'click' ? event.button !== 0 : event.button !== 1)) return;
       const link = event.target instanceof Element ? event.target.closest('a[data-card-event="link_click"]') : null;
-      if (link?.closest('[data-public-card-slug]')?.getAttribute('data-public-card-slug') !== slug) return;
-      void recordCardEvent(origin, slug, 'link_click');
+      if (!link || link.closest('[data-public-card-slug]')?.getAttribute('data-public-card-slug') !== slug) return;
+      void recordCardEvent(origin, slug, 'link_click', link.getAttribute('data-card-link-id') ?? undefined);
     }
     view();
     document.addEventListener('visibilitychange', view);

@@ -34,7 +34,8 @@ class PublicCardEventTest extends TestCase
         foreach ($card->events()->get() as $event) {
             $this->assertSame('web', $event->source);
             $this->assertTrue($event->created_at->equalTo(now()));
-            $this->assertSame(['id', 'card_id', 'event_type', 'source', 'created_at', 'updated_at'], array_keys($event->getAttributes()));
+            $this->assertSame(['id', 'card_id', 'event_type', 'source', 'created_at', 'updated_at', 'card_link_id'], array_keys($event->getAttributes()));
+            $this->assertNull($event->card_link_id);
         }
     }
 
@@ -87,7 +88,7 @@ class PublicCardEventTest extends TestCase
     {
         $card = Card::factory()->published()->create();
         $this->postJson($this->endpoint($card), ['event_type' => 'view', 'card_id' => $card->id, 'source' => 'qr', 'created_at' => '2000-01-01', 'ip' => '192.0.2.1'])
-            ->assertUnprocessable()->assertJsonValidationErrors('payload')->assertJsonPath('errors.payload.0', 'Only event_type may be supplied.');
+            ->assertUnprocessable()->assertJsonValidationErrors('payload')->assertJsonPath('errors.payload.0', 'Only event_type and link_id may be supplied.');
         $this->assertDatabaseCount('card_events', 0);
     }
 

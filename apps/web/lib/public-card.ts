@@ -37,7 +37,8 @@ export function parsePublicCard(value: unknown, slug: string): PublicCard {
   const links: PublicCard['links'] = [];
   for (const link of value.links) {
     if (!object(link) || typeof link.type !== 'string' || typeof link.label !== 'string' || !httpUrl(link.url)) continue;
-    links.push({ type: link.type, label: link.label, url: link.url });
+    const id = typeof link.id === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(link.id) ? link.id : undefined;
+    links.push({ id, type: link.type, label: link.label, url: link.url });
   }
   const assets: PublicCard['assets'] = [];
   for (const asset of value.assets) {

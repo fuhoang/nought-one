@@ -1,10 +1,10 @@
-export async function recordCardEvent(origin: string, slug: string, eventType: 'view' | 'link_click'): Promise<void> {
+export async function recordCardEvent(origin: string, slug: string, eventType: 'view' | 'link_click', linkId?: string): Promise<void> {
   try {
     await fetch(new URL(`/api/v1/public/cards/${encodeURIComponent(slug)}/events`, origin), {
       method: 'POST',
       credentials: 'omit',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ event_type: eventType }),
+      body: JSON.stringify({ event_type: eventType, link_id: linkId }),
       cache: 'no-store',
       referrerPolicy: 'no-referrer',
       redirect: 'error',
