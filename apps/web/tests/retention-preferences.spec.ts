@@ -54,6 +54,175 @@ async function observePut(page: Page, action: (route: Route) => Promise<void>) {
   await page.route(`**${endpoint}`, route => route.request().method() === 'PUT' ? action(route) : route.fallback());
 }
 
+test('dashboard advance notice is informational, keyboard-accessible and uses fresh dates', async ({ page, session }) => {
+  let mode: 'off' | 'scheduled' | 'changed' | 'error' | 'invalid' | 'active' = 'off';
+  const start = '2090-02-01T10:00:00.000Z';
+  const initialEnd = '2090-03-03T10:00:00.000Z';
+  const changedEnd = '2090-03-04T10:00:00.000Z';
+  await page.route('**/api/v1/me/entitlements', async route => {
+    if (mode === 'error') return route.fulfill({ status: 503, json: {} });
+    const response = await route.fetch();
+    const { data } = await response.json();
+    await route.fulfill({ response, json: { data: {
+      ...data,
+      enforcement_enabled: false,
+      features: { ...data.features, dashboard_transition_notices: mode !== 'off' },
+      transition: {
+        status: mode === 'active' ? 'active' : 'scheduled',
+        notice_starts_at: mode === 'invalid' ? 'invalid' : start,
+        expires_at: mode === 'changed' ? changedEnd : initialEnd,
+      },
+    } } });
+  });
+  await login(page, session);
+  const notice = page.getByRole('region', { name: 'A card-limit transition is scheduled' });
+  await expect(page.getByRole('button', { name: 'All' })).toContainText('(1)');
+  await expect(notice).toHaveCount(0);
+
+  const writes: string[] = [];
+  page.on('request', request => {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method())) writes.push(request.url());
+  });
+  mode = 'scheduled';
+  await page.reload();
+  await expect(notice).toContainText('Commercial card limits aren’t being applied right now.');
+  await expect(notice.locator('time').nth(0)).toHaveAttribute('datetime', start);
+  await expect(notice.locator('time').nth(1)).toHaveAttribute('datetime', initialEnd);
+  await expect(notice.locator('time').nth(1)).toContainText('UTC');
+  await expect(page.getByRole('link', { name: 'Retention preferences' })).toHaveCount(0);
+  const review = notice.getByRole('link', { name: 'Review cards' });
+  await review.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('group', { name: 'Filter cards' })).toBeFocused();
+  expect(await notice.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+
+  mode = 'changed';
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+  await expect(notice.locator('time').nth(1)).toHaveAttribute('datetime', changedEnd);
+  mode = 'error';
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+  await expect(page.getByRole('button', { name: 'Retry allowance check' })).toBeVisible();
+  await expect(notice).toHaveCount(0);
+  mode = 'invalid';
+  await page.getByRole('button', { name: 'Retry allowance check' }).click();
+  await expect(page.getByRole('button', { name: 'All' })).toContainText('(1)');
+  await expect(notice).toHaveCount(0);
+  mode = 'active';
+  const activeRefresh = page.waitForResponse(response => response.url().endsWith('/me/entitlements') && response.ok());
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+  await activeRefresh;
+  await expect(page.getByRole('button', { name: 'All' })).toContainText('(1)');
+  await expect(page.getByRole('heading', { name: 'Review your cards before the transition ends' })).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
+test('active notice follows edit permission and an elapsed notice does not claim application', async ({ page, session }) => {
+  let status = 'active';
+  let editable = true;
+  await page.route('**/api/v1/me/entitlements', async route => {
+    const response = await route.fetch();
+    const { data } = await response.json();
+    await route.fulfill({ response, json: { data: {
+      ...data,
+      enforcement_enabled: true,
+      features: { ...data.features, dashboard_transition_notices: true },
+      transition: {
+        status,
+        notice_starts_at: '2026-02-01T10:00:00.000Z',
+        expires_at: status === 'expired' ? '2026-03-03T10:00:00.000Z' : '2090-03-03T10:00:00.000Z',
+      },
+    } } });
+  });
+  await page.route(`**${endpoint}`, route => route.fulfill({ json: { data: {
+    can_update: editable, max_selections: 2, selections: [],
+  } } }));
+  await login(page, session);
+  const active = page.getByRole('region', { name: 'Review your cards before the transition ends' });
+  await expect(active.getByRole('link', { name: 'Retention preferences' })).toBeVisible();
+  await expect(active).toContainText('don’t guarantee');
+
+  editable = false;
+  const permission = page.waitForResponse(response => response.url().endsWith(endpoint));
+  await page.reload();
+  await permission;
+  await expect(active.getByRole('link', { name: 'Retention preferences' })).toHaveCount(0);
+  await expect(active.getByRole('link', { name: 'Review cards' })).toBeVisible();
+
+  status = 'expired';
+  await page.reload();
+  const expired = page.getByRole('region', { name: 'The card-limit transition window has ended' });
+  await expect(expired).toContainText('doesn’t tell you whether any cards changed');
+  await expect(expired.getByRole('link', { name: 'Retention preferences' })).toHaveCount(0);
+});
+
+for (const scenario of ['scheduled start', 'active expiry', 'flag off'] as const) {
+  test(`dashboard boundary clock skew: ${scenario}`, async ({ page, session }) => {
+    const expiryCase = scenario === 'active expiry';
+    const enabled = scenario !== 'flag off';
+    const browserStart = Date.parse('2030-01-02T12:00:00Z');
+    const boundary = browserStart + 60_000;
+    const skew = 20_000;
+    let serverNow = browserStart - skew;
+    let entitlementReads = 0;
+    const initialHeading = expiryCase ? 'Review your cards before the transition ends' : 'A card-limit transition is scheduled';
+    const nextHeading = expiryCase ? 'The card-limit transition window has ended' : 'Review your cards before the transition ends';
+    const start = new Date(expiryCase ? boundary - 86_400_000 : boundary).toISOString();
+    const end = new Date(expiryCase ? boundary : boundary + 86_400_000).toISOString();
+
+    await page.route('**/api/v1/me/entitlements', async route => {
+      entitlementReads++;
+      const response = await route.fetch();
+      const { data } = await response.json();
+      const status = serverNow < boundary ? (expiryCase ? 'active' : 'scheduled') : (expiryCase ? 'expired' : 'active');
+      await route.fulfill({ response, json: { data: {
+        ...data,
+        enforcement_enabled: true,
+        features: { ...data.features, dashboard_transition_notices: enabled },
+        transition: { status, notice_starts_at: start, expires_at: end },
+      } } });
+    });
+    await page.route(`**${endpoint}`, route => route.fulfill({ json: { data: {
+      can_update: expiryCase ? serverNow < boundary : serverNow >= boundary,
+      max_selections: 2, selections: [],
+    } } }));
+    await page.clock.install({ time: browserStart - 60_000 });
+    await login(page, session);
+    await page.clock.pauseAt(browserStart);
+    const initialNotice = page.getByRole('region', { name: initialHeading });
+    const retention = page.getByRole('link', { name: 'Retention preferences' });
+    if (!enabled) {
+      await expect(page.getByText(/Transition scheduled/)).toBeVisible();
+      await expect(initialNotice).toHaveCount(0);
+      await page.clock.runFor(100_000);
+      expect(entitlementReads).toBe(1);
+      return;
+    }
+
+    await expect(initialNotice).toBeVisible();
+    await expect(retention).toHaveCount(expiryCase ? 1 : 0);
+    const earlyRefresh = page.waitForResponse(response => response.url().endsWith('/me/entitlements'));
+    serverNow = boundary - skew;
+    await page.clock.runFor(60_000);
+    await earlyRefresh;
+    await expect(initialNotice).toBeVisible();
+    await expect(retention).toHaveCount(expiryCase ? 1 : 0);
+    expect(entitlementReads).toBe(2);
+
+    serverNow = boundary + 9_999;
+    await page.clock.runFor(29_999);
+    expect(entitlementReads).toBe(2);
+
+    const authoritativeRefresh = page.waitForResponse(response => response.url().endsWith('/me/entitlements'));
+    serverNow++;
+    await page.clock.runFor(1);
+    await authoritativeRefresh;
+    await expect(page.getByRole('region', { name: nextHeading })).toBeVisible();
+    await expect(initialNotice).toHaveCount(0);
+    await expect(retention).toHaveCount(expiryCase ? 0 : 1);
+    expect(entitlementReads).toBe(3);
+  });
+}
+
 test('RT-01: enforcement off hides retention entry and keeps archive actions', async ({ page, session }) => {
   test.skip(enforced, 'Requires normal enforcement-disabled configuration.');
   let writes = 0;

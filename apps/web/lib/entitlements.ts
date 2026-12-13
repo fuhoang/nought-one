@@ -14,7 +14,11 @@ export type AccountEntitlements = {
     non_archived_limit: number;
     can_create: boolean;
   };
-  transition: { status: 'none' | 'scheduled' | 'active' | 'expired'; expires_at: string | null };
+  transition: {
+    status: 'none' | 'scheduled' | 'active' | 'expired';
+    expires_at: string | null;
+    notice_starts_at?: string;
+  };
   features: Record<string, boolean>;
 };
 
@@ -48,7 +52,13 @@ export async function getEntitlements(origin: string, signal: AbortSignal): Prom
         && ['none', 'scheduled', 'active', 'expired'].includes(transition.status)
         && (transition.expires_at === null || (typeof transition.expires_at === 'string' && Number.isFinite(Date.parse(transition.expires_at))))
         && object(features) && Object.values(features).every(flag => typeof flag === 'boolean')) {
-      return response.data as AccountEntitlements;
+      const account = response.data as AccountEntitlements;
+      // Optional notice metadata must not invalidate otherwise usable allowances.
+      const { notice_starts_at: start, ...current } = account.transition;
+      if (typeof start === 'string' && current.expires_at && Date.parse(start) < Date.parse(current.expires_at)) {
+        return account;
+      }
+      return { ...account, transition: current };
     }
   }
   throw new Error('Invalid entitlement response.');
