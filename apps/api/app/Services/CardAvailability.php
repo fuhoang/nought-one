@@ -407,7 +407,8 @@ final class CardAvailability
             ->orderBy('candidate.id');
     }
 
-    private function snapshotCandidates(Connection $connection, string $ownerColumn): Builder
+    /** Build the read-only retention ranking for a qualified owner column in the enclosing query. */
+    public function snapshotCandidates(Connection $connection, string $ownerColumn): Builder
     {
         return $this->rankedCandidates($connection)->whereColumn('candidate.user_id', $ownerColumn)
             ->limit(max(array_column(config('entitlements.plans'), 'non_archived_limit')));
