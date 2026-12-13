@@ -10,6 +10,7 @@ class PublicCardLinkResource extends JsonResource
     public function toArray(Request $request): array
     {
         return [
+            'id' => $this->id,
             'type' => $this->type,
             'label' => $this->label,
             'url' => $this->url,

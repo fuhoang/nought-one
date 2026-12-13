@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import { test, expect, type Session } from './support/fixtures';
+import { test, expect, setFixtureCoverage, type Session } from './support/fixtures';
 import type { Page } from '@playwright/test';
 
 async function open(page: Page, session: Session) {
@@ -38,11 +38,47 @@ test('dashboard links to owner analytics including unpublished history with acce
 });
 
 test('empty analytics shows zeros and useful guidance', async ({ page, session }) => {
+  if (process.env.ENTITLEMENT_ENFORCEMENT_ENABLED !== 'true') setFixtureCoverage(session.card, 'pro');
   await open(page, session);
   await expect(page.getByRole('heading', { name: 'No activity yet.' })).toBeVisible();
   await expect(page.locator('.analytics-totals dd')).toHaveText(['0', '0']);
   await expect(page.locator('tbody tr')).toHaveCount(7);
   await expect(page.getByText(/Share your public card to get started/)).toBeVisible();
+  await expect(page.getByRole('radio', { name: 'Last 90 days' })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Individual link performance' })).toHaveCount(0);
+});
+
+test('Pro analytics shows retained history and attributed clicks, then falls back after downgrade', async ({ page, session }, testInfo) => {
+  test.skip(process.env.ENTITLEMENT_ENFORCEMENT_ENABLED !== 'true', 'Requires the isolated enforcement-enabled API.');
+  await seedActivity(session);
+  setFixtureCoverage(session.card, 'pro');
+  await page.context().route('https://example.com/', route => route.fulfill({ body: 'Fixture destination' }));
+  await page.goto(`/c/${session.card.slug}`);
+  const click = page.waitForResponse(response =>
+    response.url().endsWith('/events') && response.request().postDataJSON().event_type === 'link_click');
+  await page.getByRole('link', { name: 'Work', exact: false }).click();
+  const event = await click;
+  expect(event.status()).toBe(204);
+  expect(event.request().postDataJSON().link_id).toMatch(/^[a-f0-9-]{36}$/i);
+
+  await page.clock.install();
+  await open(page, session);
+  const ninetyDays = page.getByRole('radio', { name: 'Last 90 days' });
+  const performance = page.getByRole('region', { name: 'Individual link performance' });
+  await ninetyDays.check();
+  await expect(page.getByText(/History before .* is unavailable/)).toBeVisible();
+  await expect(performance.getByRole('row', { name: 'Work 1' })).toBeVisible();
+  await expect(performance.getByText('Unattributed clicks: 1')).toBeVisible();
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath('premium-analytics.png'), fullPage: true });
+
+  setFixtureCoverage(session.card, 'expired');
+  await page.clock.fastForward(60_001);
+  await expect(page.getByRole('radio', { name: 'Last 30 days' })).toBeChecked();
+  await expect(ninetyDays).toHaveCount(0);
+  await expect(performance).toHaveCount(0);
+  await expect(page.locator('.analytics-totals dd').nth(1)).toHaveText('2');
 });
 
 test('loading and failed requests hide prior data and retry preserves selected period', async ({ page, session }) => {

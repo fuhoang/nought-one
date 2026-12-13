@@ -36,10 +36,7 @@ return [
             'non_archived_limit' => 10,
             'templates' => [...CardAppearance::TEMPLATES, ...CardAppearance::PREMIUM_TEMPLATES],
             'analytics_days' => [7, 30, 90],
-            'planned_features' => [
-                'extended_analytics',
-                'individual_link_performance',
-            ],
+            'planned_features' => [],
         ],
     ],
 ];

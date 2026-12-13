@@ -119,12 +119,12 @@ class CardLinkTest extends TestCase
         $card = Card::factory()->published()->create();
         $later = CardLink::factory()->for($card)->create(['label' => 'Later', 'position' => 2]);
         CardLink::factory()->for($card)->hidden()->create(['label' => 'Secret', 'position' => 1]);
-        CardLink::factory()->for($card)->create(['label' => 'First', 'position' => 0]);
+        $first = CardLink::factory()->for($card)->create(['label' => 'First', 'position' => 0]);
 
         $response = $this->getJson('/api/v1/public/cards/'.$card->slug)->assertOk();
         $this->assertSame([
-            ['type' => 'website', 'label' => 'First', 'url' => 'https://example.com'],
-            ['type' => 'website', 'label' => 'Later', 'url' => 'https://example.com'],
+            ['id' => $first->id, 'type' => 'website', 'label' => 'First', 'url' => 'https://example.com'],
+            ['id' => $later->id, 'type' => 'website', 'label' => 'Later', 'url' => 'https://example.com'],
         ], $response->json('data.links'));
 
         $this->actingAs($card->user)->patchJson($this->linkUrl($later), ['is_visible' => false])->assertOk();

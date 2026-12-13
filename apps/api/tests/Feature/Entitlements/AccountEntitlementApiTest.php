@@ -99,7 +99,8 @@ class AccountEntitlementApiTest extends TestCase
             })
             ->assertJsonPath('data.features.premium_templates', $plan === 'pro')
             ->assertJsonPath('data.features.custom_accent', $plan === 'pro')
-            ->assertJsonMissingPath('data.features.extended_analytics')
+            ->assertJsonPath('data.features.extended_analytics', $plan === 'pro')
+            ->assertJsonPath('data.features.individual_link_performance', $plan === 'pro')
             ->assertJsonMissingPath('data.paid_through_at');
         $this->assertSame($count, $user->cards()->whereNull('archived_at')->count());
     }

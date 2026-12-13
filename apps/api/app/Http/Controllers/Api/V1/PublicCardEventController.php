@@ -27,11 +27,25 @@ class PublicCardEventController extends Controller
             $card = $availability->findPublicCard($slug, CarbonImmutable::now('UTC'), $identity->id, $owner->id);
             abort_if($card === null, 404, 'Card unavailable.');
             $type = $request->validated('event_type');
+            $linkId = $request->validated('link_id');
+            $event = $card->events()->make(['event_type' => $type, 'source' => 'web']);
             if ($type === 'link_click') {
-                abort_unless($card->links()->where('is_visible', true)->exists(), 422, 'No visible links are available.');
+                $visibleLinks = $card->links()->where('is_visible', true);
+                if ($linkId === null) {
+                    abort_unless($visibleLinks->exists(), 422, 'No visible links are available.');
+                } else {
+                    $link = $visibleLinks->whereKey($linkId)->first();
+                    abort_if($link === null, 422, 'Link unavailable.');
+                    $url = parse_url($link->url);
+                    abort_unless(isset($url['host'], $url['scheme'])
+                        && in_array(strtolower($url['scheme']), ['http', 'https'], true)
+                        && ! isset($url['user']) && ! isset($url['pass'])
+                        && ! preg_match('/[\x00-\x20\x7f]/', $link->url), 422, 'Link unavailable.');
+                    $event->card_link_id = $link->id;
+                }
             }
 
-            $card->events()->create(['event_type' => $type, 'source' => 'web']);
+            $event->save();
         });
 
         return response()->noContent()->header('Cache-Control', 'no-store');
