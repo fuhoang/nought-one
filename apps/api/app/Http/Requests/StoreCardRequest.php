@@ -4,6 +4,7 @@ namespace App\Http\Requests;
 
 use App\Models\Card;
 use App\Support\CardAppearance;
+use Closure;
 use Illuminate\Auth\Access\Response;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Support\Facades\Gate;
@@ -28,11 +29,15 @@ class StoreCardRequest extends FormRequest
             'email' => ['nullable', 'email', 'max:255'],
             'website' => ['nullable', 'url:http,https', 'max:2048'],
             'location' => ['nullable', 'string', 'max:255'],
-            'template_key' => ['sometimes', 'required', Rule::in(CardAppearance::TEMPLATES)],
+            'template_key' => ['sometimes', 'required', Rule::in([...CardAppearance::TEMPLATES, ...CardAppearance::PREMIUM_TEMPLATES])],
             'is_published' => ['sometimes', 'required', 'boolean'],
             'theme_settings' => ['sometimes', 'nullable', 'array:mode,accent', 'required_array_keys:mode,accent'],
             'theme_settings.mode' => ['required_with:theme_settings', 'string', Rule::in(CardAppearance::MODES)],
-            'theme_settings.accent' => ['required_with:theme_settings', 'string', Rule::in(CardAppearance::ACCENTS)],
+            'theme_settings.accent' => ['bail', 'required_with:theme_settings', 'string', function (string $attribute, mixed $value, Closure $fail): void {
+                if (! in_array($value, CardAppearance::ACCENTS, true) && ! CardAppearance::isCustomAccent($value)) {
+                    $fail('Choose a preset accent or a six-digit hex colour.');
+                }
+            }],
             'user_id' => ['missing'],
             'id' => ['missing'],
         ];

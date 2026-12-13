@@ -21,8 +21,7 @@ class PublicCardResource extends JsonResource
             'email' => $this->email,
             'website' => $this->website,
             'location' => $this->location,
-            'template_key' => $this->template_key,
-            'theme_settings' => CardAppearance::publicTheme($this->theme_settings),
+            ...CardAppearance::effective($this->resource),
             'assets' => PublicCardAssetResource::collection($this->whenLoaded('assets')),
             'links' => $this->whenLoaded('links', fn () => PublicCardLinkResource::collection($this->links->where('is_visible', true)->values())),
         ];

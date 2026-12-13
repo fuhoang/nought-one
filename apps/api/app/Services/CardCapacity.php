@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\AccountEntitlement;
 use App\Models\Card;
 use App\Models\User;
+use App\Support\CardAppearance;
 use App\Support\PlanId;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Exceptions\HttpResponseException;
@@ -37,7 +38,7 @@ final class CardCapacity
                 ], 409));
             }
 
-            return $cards->create($attributes);
+            return $cards->create(CardAppearance::forWrite($attributes, $this->entitlements->hasEnforcedProAccess($coverage, $at)));
         });
     }
 }

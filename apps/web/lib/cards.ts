@@ -1,4 +1,4 @@
-import type { ThemeSettings } from './card-appearance';
+import type { Appearance, ThemeSettings } from './card-appearance';
 import { apiRequest } from './browser-api';
 export type CardSummary = { id: string; slug: string; display_name: string; job_title: string | null; company: string | null; is_published: boolean; archived_at: string | null; effective_archived: boolean };
 export type CardPage = { data: CardSummary[]; meta: { current_page: number; last_page: number; total: number } };
@@ -9,7 +9,22 @@ export function getCards(origin: string, page: number, signal: AbortSignal, filt
 
 export type CardLink = { id: string; type: string; label: string; url: string; position: number; is_visible: boolean };
 export type CardAsset = { id: string; type: 'avatar' | 'logo'; mime_type: string; file_size: number; url: string };
-export type Card = CardSummary & { remove_promotional_branding?: boolean; can_remove_promotional_branding?: boolean; bio: string | null; phone: string | null; email: string | null; website: string | null; location: string | null; template_key: string; theme_settings: ThemeSettings | null; links: CardLink[]; assets: CardAsset[] };
+export type Card = CardSummary & {
+  remove_promotional_branding?: boolean;
+  can_remove_promotional_branding?: boolean;
+  can_use_premium_appearance?: boolean;
+  appearance_enforcement_enabled?: boolean;
+  effective_appearance?: Appearance;
+  bio: string | null;
+  phone: string | null;
+  email: string | null;
+  website: string | null;
+  location: string | null;
+  template_key: string;
+  theme_settings: ThemeSettings | null;
+  links: CardLink[];
+  assets: CardAsset[];
+};
 export type CardResponse = { data: Card };
 export type SwapRequest = { archive_card_id: string; restore_card_id: string };
 export type SwapResponse = { data: { archived_card: Card; restored_card: Card } };

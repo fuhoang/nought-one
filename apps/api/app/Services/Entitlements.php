@@ -36,6 +36,11 @@ final class Entitlements
 
     public function canRemovePromotionalBranding(?AccountEntitlement $entitlement, CarbonImmutable $at): bool
     {
+        return $this->hasEnforcedProAccess($entitlement, $at);
+    }
+
+    public function hasEnforcedProAccess(?AccountEntitlement $entitlement, CarbonImmutable $at): bool
+    {
         return $this->enforcementEnabled() && $this->effectivePlan($entitlement, $at) === PlanId::Pro;
     }
 

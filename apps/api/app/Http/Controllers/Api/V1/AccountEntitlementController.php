@@ -40,7 +40,10 @@ final class AccountEntitlementController extends Controller
                 'can_create' => $capacity->canCreate($plan, $snapshot['total']),
             ],
             'transition' => ['status' => $transition, 'expires_at' => $transitionEnd?->toISOString()],
-            'features' => array_fill_keys($entitlements->implementedFeatures(), true),
+            'features' => [
+                ...array_fill_keys($entitlements->implementedFeatures(), true),
+                ...array_fill_keys(['premium_templates', 'custom_accent'], $entitlements->hasEnforcedProAccess($coverage, $at)),
+            ],
         ]))->response()->header('Cache-Control', 'private, no-store');
     }
 }

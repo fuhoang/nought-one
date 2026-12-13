@@ -1,7 +1,7 @@
 import { test, expect, png, setFixtureCoverage, type Session } from './support/fixtures';
 import type { Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
-import { appearanceOf, safeWebsite } from '../lib/card-appearance';
+import { appearanceAttributes, appearanceOf, safeWebsite } from '../lib/card-appearance';
 
 async function edit(page: Page, session: Session) {
   await page.context().addCookies((await session.api.storageState()).cookies);
@@ -11,6 +11,70 @@ async function edit(page: Page, session: Session) {
 async function stored(session: Session) { return (await (await session.api.get(`/api/v1/cards/${session.card.id}`)).json()).data; }
 const preview = (page: Page) => page.getByRole('region', { name: 'Live preview', exact: true });
 const appearance = (page: Page) => page.getByRole('region', { name: 'Appearance', exact: true });
+
+test('custom accent foreground chooses a legible colour', () => {
+  for (const mode of ['light', 'dark'] as const) {
+    for (const [accent, foreground] of [['#000000', '#fff'], ['#FFFFFF', '#000'], ['#757575', '#fff'], ['#767676', '#000']]) {
+      const { style } = appearanceAttributes(appearanceOf({ theme_settings: { mode, accent } }));
+      expect(style).toEqual({ '--card-accent': accent, '--card-accent-text': foreground });
+    }
+  }
+});
+
+test('premium controls are unavailable to Free accounts', async ({ page, session }) => {
+  await edit(page, session);
+  const editorial = appearance(page).getByRole('radio', { name: /Editorial/ });
+  if (process.env.ENTITLEMENT_ENFORCEMENT_ENABLED === 'true') {
+    await expect(editorial).toBeDisabled();
+    await expect(appearance(page).getByLabel(/Custom accent/)).toBeDisabled();
+  } else {
+    await expect(editorial).toHaveCount(0);
+    await expect(appearance(page).getByLabel(/Custom accent/)).toHaveCount(0);
+  }
+});
+
+test('Pro appearance previews, persists, renders on the server and falls back on expiry', async ({ page, session }) => {
+  test.skip(process.env.ENTITLEMENT_ENFORCEMENT_ENABLED !== 'true', 'Requires isolated enforcement-enabled API');
+  setFixtureCoverage(session.card, 'pro');
+  await edit(page, session);
+  const controls = appearance(page);
+  const shell = preview(page).locator('.public-card-shell');
+  const publicPath = '/c/' + session.card.slug;
+  const publicShell = page.locator('.public-card-shell');
+
+  await controls.getByRole('radio', { name: /Editorial/ }).check();
+  await controls.getByLabel('Custom hex colour').fill('#767676');
+  await expect(shell).toHaveAttribute('data-template', 'editorial');
+  await expect(shell).toHaveAttribute('data-accent', 'custom');
+  await controls.getByRole('button', { name: 'Discard appearance changes' }).click();
+  await expect(shell).toHaveAttribute('data-template', 'minimal');
+  await expect(shell).toHaveAttribute('data-accent', 'neutral');
+
+  for (const [template, mode] of [['editorial', 'light'], ['signature', 'dark']]) {
+    await controls.getByRole('radio', { name: new RegExp(template, 'i') }).check();
+    await controls.getByRole('radio', { name: new RegExp('^' + mode + '$', 'i') }).check();
+    await controls.getByLabel('Custom hex colour').fill(mode === 'light' ? '#757575' : '#ffffff');
+    await controls.getByRole('button', { name: 'Save appearance', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Appearance saved.' })).toBeVisible();
+    const response = await page.request.get(publicPath);
+    expect(await response.text()).toContain('data-template="' + template + '"');
+    await page.goto(publicPath);
+    await expect(publicShell).toHaveAttribute('data-template', template);
+    await expect(publicShell).toHaveAttribute('data-mode', mode);
+    await expect(publicShell).toHaveAttribute('data-accent', 'custom');
+    await expect(page.getByRole('heading', { level: 1, name: session.card.display_name })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await expect.poll(async () => (await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+    await edit(page, session);
+  }
+
+  setFixtureCoverage(session.card, 'expired');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(shell).toHaveAttribute('data-template', 'minimal');
+  expect((await stored(session)).template_key).toBe('signature');
+  await page.goto(publicPath);
+  await expect(publicShell).toHaveAttribute('data-accent', 'neutral');
+});
 
 test('Pro branding preview, discard, save, and server rendering', async ({ page, session, playwright }) => {
   test.skip(process.env.ENTITLEMENT_ENFORCEMENT_ENABLED !== 'true', 'Requires isolated enforcement-enabled API');
