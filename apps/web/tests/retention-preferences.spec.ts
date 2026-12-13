@@ -187,12 +187,12 @@ for (const scenario of ['scheduled start', 'active expiry', 'flag off'] as const
     } } }));
     await page.clock.install({ time: browserStart - 60_000 });
     await login(page, session);
-    await page.clock.pauseAt(browserStart);
     const initialNotice = page.getByRole('region', { name: initialHeading });
     const retention = page.getByRole('link', { name: 'Retention preferences' });
     if (!enabled) {
       await expect(page.getByText(/Transition scheduled/)).toBeVisible();
       await expect(initialNotice).toHaveCount(0);
+      await page.clock.pauseAt(browserStart);
       await page.clock.runFor(100_000);
       expect(entitlementReads).toBe(1);
       return;
@@ -200,6 +200,8 @@ for (const scenario of ['scheduled start', 'active expiry', 'flag off'] as const
 
     await expect(initialNotice).toBeVisible();
     await expect(retention).toHaveCount(expiryCase ? 1 : 0);
+    // Let initial entitlement and permission reads render before freezing browser timers.
+    await page.clock.pauseAt(browserStart);
     const earlyRefresh = page.waitForResponse(response => response.url().endsWith('/me/entitlements'));
     serverNow = boundary - skew;
     await page.clock.runFor(60_000);
