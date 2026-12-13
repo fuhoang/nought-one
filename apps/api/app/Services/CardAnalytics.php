@@ -19,13 +19,21 @@ class CardAnalytics
         $today = $at->utc()->startOfDay();
         $start = $today->subDays($days - 1);
         $availableFrom = $start->max(self::retentionCutoff($at));
-        $events = $card->events()->toBase()
+        $aggregates = $card->events()->toBase()
             ->where('created_at', '>=', $availableFrom->toDateTimeString())
-            ->where('created_at', '<', $today->addDay()->toDateTimeString());
-        $counts = (clone $events)
+            ->where('created_at', '<', $today->addDay()->toDateTimeString())
             ->whereIn('event_type', ['view', 'link_click'])
-            ->selectRaw("DATE(created_at) as date, COUNT(CASE WHEN event_type = 'view' THEN 1 END) as views, COUNT(CASE WHEN event_type = 'link_click' THEN 1 END) as link_clicks")
-            ->groupByRaw('DATE(created_at)')->orderBy('date')->get()->keyBy('date');
+            ->selectRaw("DATE(created_at) as date, COUNT(CASE WHEN event_type = 'view' THEN 1 END) as views, COUNT(CASE WHEN event_type = 'link_click' THEN 1 END) as link_clicks");
+        if ($premium) {
+            // Both breakdowns use one PostgreSQL statement snapshot. Only link rows have a null date.
+            $rows = $aggregates->addSelect('card_link_id')
+                ->groupByRaw('GROUPING SETS ((DATE(created_at)), (card_link_id))')->get();
+            [$counts, $linkCounts] = $rows->partition(fn (object $row): bool => $row->date !== null);
+            $clicks = $linkCounts->pluck('link_clicks', 'card_link_id');
+        } else {
+            $counts = $aggregates->groupByRaw('DATE(created_at)')->get();
+        }
+        $counts = $counts->keyBy('date');
         $daily = [];
         for ($day = $availableFrom; $day->lessThanOrEqualTo($today); $day = $day->addDay()) {
             $count = $counts->get($day->toDateString());
@@ -40,9 +48,6 @@ class CardAnalytics
         ];
 
         if ($premium) {
-            $clicks = $events->where('event_type', 'link_click')
-                ->selectRaw('card_link_id, COUNT(*) as clicks')->groupBy('card_link_id')
-                ->pluck('clicks', 'card_link_id');
             $unattributed = (int) $clicks->pull('', 0);
             $links = $card->links()->get(['id', 'label', 'is_visible'])->map(fn ($link) => [
                 'id' => $link->id,
