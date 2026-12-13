@@ -13,6 +13,9 @@ import { useConfirmation } from '@/components/editor/confirm-dialog';
 import { RetentionEntry } from '@/components/retention/retention-entry';
 import { TransitionSummary } from '@/components/retention/transition-summary';
 import { atTransitionExpiry } from '@/lib/transition-expiry';
+import { TransitionNotice } from './transition-notice';
+
+const boundaryRetryDelay = 30_000;
 
 const filters: { value: CardArchiveFilter; label: string }[] = [
   { value: 'all', label: 'All' }, { value: 'active', label: 'Active' }, { value: 'archived', label: 'Archived' },
@@ -57,15 +60,44 @@ function CardDashboard({ origin, user, recheck, walletBadge }: { origin: string;
   const [appleWallet, setAppleWallet] = useState(false);
   const { state: entitlement, refresh: refreshEntitlements } = useEntitlements(origin, recheck);
   const account = entitlement.status === 'ready' ? entitlement.data : null;
-  const checkedExpiry = useRef<string | null>(null);
+  const noticesEnabled = account?.features.dashboard_transition_notices === true;
+  const noticeAccount = noticesEnabled && account?.transition.notice_starts_at
+    && account.transition.status !== 'none'
+    && (account.enforcement_enabled || account.transition.status === 'scheduled') ? account : null;
+  const activeNotice = noticeAccount?.transition.status === 'active';
+  const checkedBoundary = useRef<string | null>(null);
   const transitionExpiry = account?.enforcement_enabled && account.transition.status === 'active' ? account.transition.expires_at : null;
+  const scheduledStart = noticeAccount?.transition.status === 'scheduled' ? noticeAccount.transition.notice_starts_at : null;
+  const boundary = scheduledStart || transitionExpiry;
+  const retryBoundary = noticeAccount !== null;
   useEffect(() => {
-    if (!transitionExpiry || checkedExpiry.current === transitionExpiry) return;
-    return atTransitionExpiry(Date.parse(transitionExpiry), () => {
-      checkedExpiry.current = transitionExpiry;
+    if (!boundary) return;
+    const key = scheduledStart ? `start:${boundary}` : `end:${boundary}`;
+    const revalidate = () => {
+      checkedBoundary.current = key;
       refreshEntitlements();
-    });
-  }, [transitionExpiry, refreshEntitlements]);
+    };
+    if (checkedBoundary.current !== key) return atTransitionExpiry(Date.parse(boundary), revalidate);
+    if (!retryBoundary) return;
+
+    // If the server still reports this boundary, the browser may have checked too early.
+    return atTransitionExpiry(Math.max(Date.parse(boundary), Date.now() + boundaryRetryDelay), revalidate);
+  }, [boundary, scheduledStart, retryBoundary, refreshEntitlements]);
+  useEffect(() => {
+    if (!noticesEnabled) return;
+    function onVisible() {
+      if (document.visibilityState === 'visible') refreshEntitlements();
+    }
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted) refreshEntitlements();
+    }
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, [noticesEnabled, refreshEntitlements]);
   const creationBlocked = account?.cards.can_create === false;
   const aboveAllowance = !!account?.enforcement_enabled && account.cards.non_archived > account.cards.non_archived_limit;
   const restoreFull = !!account?.enforcement_enabled && account.cards.non_archived >= account.cards.non_archived_limit;
@@ -247,7 +279,7 @@ function CardDashboard({ origin, user, recheck, walletBadge }: { origin: string;
     <main id="dashboard-main" className="dashboard-main">
       <div className="dashboard-heading">
         <div><p className="eyebrow">YOUR NOUGHT.ONE</p><h1 ref={listHeading} tabIndex={-1}>Your cards.</h1><p>Your introductions, all in one place.</p>
-          {account?.enforcement_enabled && <TransitionSummary account={account} />}
+          {account?.enforcement_enabled && <TransitionSummary account={account} showStatus={!noticeAccount} />}
           {account?.enforcement_enabled && <p id="active-card-allowance" className="field-hint">
             {aboveAllowance ? 'You’re above your active-card allowance. Archive cards to reach it before swapping, or go below it to restore.'
               : restoreFull ? 'Your active-card allowance is full. Swap with an active card, or archive one first.'
@@ -259,12 +291,15 @@ function CardDashboard({ origin, user, recheck, walletBadge }: { origin: string;
           {account && !account.enforcement_enabled && <span className="dashboard-count">{account.cards.total} {account.cards.total === 1 ? 'card' : 'cards'}</span>}
         </div>
       </div>
-      {account?.enforcement_enabled && <RetentionEntry origin={origin} account={account} onExpired={recheck} />}
+      {noticeAccount && <TransitionNotice account={noticeAccount}>
+        {activeNotice && <RetentionEntry origin={origin} account={noticeAccount} onExpired={recheck} editOnly />}
+      </TransitionNotice>}
+      {account?.enforcement_enabled && !activeNotice && <RetentionEntry origin={origin} account={account} onExpired={recheck} />}
       {creationBlocked && <p id="card-quota-message" className="field-hint" role="status">{cardQuotaMessage}</p>}
       {entitlement.status === 'error' && <div className="form-feedback"><p role="status">Card allowance is temporarily unavailable. You can still archive and manage your cards.</p><button className="button button-secondary" onClick={refreshEntitlements}>Retry allowance check</button></div>}
       <VerificationNotice origin={origin} user={user} onExpired={recheck} />
       <p role="alert" className="form-feedback">{logoutError || actionError}</p>
-      {!signingOut && <div className="dashboard-filters" role="group" aria-label="Filter cards">
+      {!signingOut && <div id="dashboard-card-filters" tabIndex={-1} className="dashboard-filters" role="group" aria-label="Filter cards">
         {filters.map(({ value, label }) => {
           const count = value === 'all' ? account?.cards.total : value === 'active' ? account?.cards.non_archived : account?.cards.archived;
           return <button key={value} type="button" className={`button button-${filter === value ? 'primary' : 'secondary'}`}

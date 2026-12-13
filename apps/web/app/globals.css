@@ -206,6 +206,9 @@ body {
 
 .dashboard-filters, .dashboard-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .dashboard-filters { margin-bottom: 16px; }
+.dashboard-transition-notice { border: 1px solid #deded9; padding: 16px; margin-bottom: 16px; }
+.dashboard-transition-notice h2 { font-size: 1.125rem; font-weight: 600; }
+.dashboard-transition-notice p { margin-top: 8px; }
 .dashboard-card-actions { margin-top: 12px; }
 .dashboard-card-actions .field-hint { flex-basis: 100%; }
 .dashboard-card-actions button, .swap-card-dialog :is(h2,p,legend,.swap-candidate span) { overflow-wrap: anywhere; }

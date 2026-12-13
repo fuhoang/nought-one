@@ -6,6 +6,8 @@ use App\Support\PlanId;
 return [
     // Future enforcement consumers must check this separately from configured limits.
     'enforcement_enabled' => env('ENTITLEMENT_ENFORCEMENT_ENABLED', false),
+    // Customer-facing environments must only contain approved transition windows before enabling notices.
+    'dashboard_transition_notices_enabled' => env('DASHBOARD_TRANSITION_NOTICES_ENABLED', false),
 
     'implemented_features' => [
         'public_profiles',
