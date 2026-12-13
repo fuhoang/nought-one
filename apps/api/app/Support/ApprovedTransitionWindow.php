@@ -6,7 +6,7 @@ use App\Models\AccountEntitlement;
 use Carbon\CarbonImmutable;
 use InvalidArgumentException;
 
-/** Construct only from a trusted, current approval record, never entitlement dates alone. */
+/** Approval identity and dates; possession does not establish current approval. */
 final readonly class ApprovedTransitionWindow
 {
     public function __construct(

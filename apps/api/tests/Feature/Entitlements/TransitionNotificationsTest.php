@@ -9,6 +9,7 @@ use App\Services\TransitionNotificationEmail;
 use App\Services\TransitionNotificationPlanner;
 use App\Support\AppliedTransition;
 use App\Support\ApprovedTransitionWindow;
+use App\Support\TransitionApprovalAuthority;
 use App\Support\TransitionMilestone;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -17,6 +18,7 @@ use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Queue;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
+use RuntimeException;
 use Tests\TestCase;
 
 class TransitionNotificationsTest extends TestCase
@@ -40,7 +42,7 @@ class TransitionNotificationsTest extends TestCase
             'transition_expires_at' => $start->addDays(45),
         ]);
         $this->window = new ApprovedTransitionWindow('fixture-account', 'v1', $start, $start->addDays(45), $start);
-        $this->planner = app(TransitionNotificationPlanner::class);
+        $this->planner = $this->plannerWithCurrentApproval($this->window);
     }
 
     public function test_planning_is_disabled_by_default_and_requires_explicit_window_approval(): void
@@ -97,9 +99,67 @@ class TransitionNotificationsTest extends TestCase
 
         $this->assertSame([$id => ['state' => 'obsolete']], $this->planner->plan($this->entitlement, $at, recordedIds: [$id]));
         $new = new ApprovedTransitionWindow($this->window->accountId, 'v2', $this->window->startsAt, $this->window->expiresAt, $this->window->approvedAt);
-        $result = $this->planner->plan($this->entitlement, $at, $new, [$id]);
+        $result = $this->plannerWithCurrentApproval($new)->plan($this->entitlement, $at, $new, [$id]);
         $this->assertSame('obsolete', $result[$id]['state']);
         $this->assertSame('planned', $result[$new->notificationId(TransitionMilestone::SevenDays)]['state']);
+    }
+
+    public function test_authority_state_changes_reject_old_approvals_even_when_dates_are_reinstated(): void
+    {
+        config(['transition-notifications.planning_enabled' => true]);
+        $at = $this->window->expiresAt->subDays(7);
+        $oldId = $this->window->notificationId(TransitionMilestone::SevenDays);
+        $new = new ApprovedTransitionWindow($this->window->accountId, 'v2', $this->window->startsAt, $this->window->expiresAt, $at);
+        $authority = $this->createMock(TransitionApprovalAuthority::class);
+        $authority->expects($this->exactly(5))->method('currentActiveApproval')
+            ->with($this->window->accountId, $at)
+            ->willReturnOnConsecutiveCalls($this->window, null, $new, $new, $new);
+        $planner = new TransitionNotificationPlanner($authority);
+        Mail::fake();
+        Queue::fake();
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+
+        $this->assertSame('planned', $planner->plan($this->entitlement, $at, $this->window)[$oldId]['state']);
+        $this->assertSame([], $planner->plan($this->entitlement, $at, $this->window)); // Withdrawn.
+        $this->assertSame([], $planner->plan($this->entitlement, $at, $this->window)); // Superseded.
+        $this->assertSame('planned', $planner->plan($this->entitlement, $at, $new)[$new->notificationId(TransitionMilestone::SevenDays)]['state']);
+        $this->assertSame([$oldId => ['state' => 'obsolete']], $planner->plan($this->entitlement, $at, $this->window, [$oldId]));
+
+        $this->assertSame([], DB::getQueryLog());
+        DB::disableQueryLog();
+        Mail::assertNothingOutgoing();
+        Queue::assertNothingPushed();
+    }
+
+    public function test_missing_unavailable_or_mismatched_authority_fails_closed(): void
+    {
+        config(['transition-notifications.planning_enabled' => true]);
+        $at = $this->window->expiresAt->subDays(7);
+        $authority = $this->createStub(TransitionApprovalAuthority::class);
+        $authority->method('currentActiveApproval')->willThrowException(new RuntimeException('Approval authority unavailable'));
+        $otherAccount = new ApprovedTransitionWindow('other-account', 'v1', $this->window->startsAt, $this->window->expiresAt, $this->window->approvedAt);
+        $otherDates = new ApprovedTransitionWindow($this->window->accountId, 'v1', $this->window->startsAt, $this->window->expiresAt->addDay(), $this->window->approvedAt);
+        Mail::fake();
+        Queue::fake();
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+
+        foreach ([
+            app(TransitionNotificationPlanner::class),
+            $this->plannerWithCurrentApproval(null),
+            new TransitionNotificationPlanner($authority),
+            $this->plannerWithCurrentApproval($otherAccount),
+            $this->plannerWithCurrentApproval($otherDates),
+        ] as $planner) {
+            $this->assertSame([], $planner->plan($this->entitlement, $at, $this->window));
+        }
+        $this->assertSame([], $this->planner->plan($this->entitlement, $at, $otherAccount));
+
+        $this->assertSame([], DB::getQueryLog());
+        DB::disableQueryLog();
+        Mail::assertNothingOutgoing();
+        Queue::assertNothingPushed();
     }
 
     public function test_planning_does_not_write_or_dispatch_and_applied_requires_matching_evidence(): void
@@ -113,6 +173,7 @@ class TransitionNotificationsTest extends TestCase
         $this->entitlement->save();
         $at = $this->window->expiresAt;
         $window = new ApprovedTransitionWindow($owner->id, 'v1', $this->window->startsAt, $at, $this->window->approvedAt);
+        $this->planner = $this->plannerWithCurrentApproval($window);
         config(['transition-notifications.planning_enabled' => true, 'entitlements.enforcement_enabled' => false]);
         Mail::fake();
         Queue::fake();
@@ -171,5 +232,13 @@ class TransitionNotificationsTest extends TestCase
 
         Mail::assertNothingOutgoing();
         Queue::assertNothingPushed();
+    }
+
+    private function plannerWithCurrentApproval(?ApprovedTransitionWindow $approval): TransitionNotificationPlanner
+    {
+        $authority = $this->createStub(TransitionApprovalAuthority::class);
+        $authority->method('currentActiveApproval')->willReturn($approval);
+
+        return new TransitionNotificationPlanner($authority);
     }
 }

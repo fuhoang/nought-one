@@ -5,13 +5,17 @@ namespace App\Services;
 use App\Models\AccountEntitlement;
 use App\Support\AppliedTransition;
 use App\Support\ApprovedTransitionWindow;
+use App\Support\TransitionApprovalAuthority;
 use App\Support\TransitionMilestone;
 use Carbon\CarbonImmutable;
+use RuntimeException;
 
 final class TransitionNotificationPlanner
 {
+    public function __construct(private ?TransitionApprovalAuthority $authority = null) {}
+
     /**
-     * Pass only this account's ledger IDs and its current, non-withdrawn approval.
+     * Pass only this account's ledger IDs. The candidate approval must be independently confirmed.
      *
      * @param  list<string>  $recordedIds
      * @return array<string, array{state: 'planned'|'obsolete'|'already_recorded', milestone?: TransitionMilestone, trigger_at?: CarbonImmutable}>
@@ -29,6 +33,16 @@ final class TransitionNotificationPlanner
 
         $result = array_fill_keys($recordedIds, ['state' => 'obsolete']);
         if ($approval === null || ! $approval->matches($entitlement, $at)) {
+            return $result;
+        }
+
+        try {
+            $current = $this->authority?->currentActiveApproval($entitlement->user_id, $at);
+        } catch (RuntimeException) {
+            return $result;
+        }
+
+        if ($current?->fingerprint() !== $approval->fingerprint()) {
             return $result;
         }
 

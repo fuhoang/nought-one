@@ -24,7 +24,9 @@ Substitute any of the four milestone identifiers. The command prints only the re
 
 The planning flag defaults to false. Enabling it in a local test allows calculation only; it does not approve the proposed policy. The reminder leads are UTC days before the recorded expiry (draft: 30, 7, 1). Each candidate is eligible on the half-open interval from its trigger until the configured candidate window ends (draft: 60 minutes). A reminder cannot trigger before the window opens or before it was approved. There is no catch-up. An applied milestone instead starts at the matching authoritative operation's recorded completion time. Expiry alone never qualifies.
 
-Callers must supply the current, non-withdrawn approval from a trusted source. It binds the account, the exact dates and a non-reusable approval version. There is no approval producer in this phase. Cancelled approvals must be omitted; reinstatement requires a fresh version even when dates match. Applied evidence must come from the authoritative successful operation log, be bound to this fingerprint, and not be future-dated. The fixture is not an example of how to authorize real delivery.
+The supplied approval is only a candidate. The planner independently asks the read-only approval authority for the account's current active record at the supplied time. It requires an exact fingerprint match, including account, UTC dates, approval time and version. Missing, withdrawn or unknown states return no active record; unavailable authority data also fails closed. Reinstating identical dates requires a fresh, never-reused version, so replaying the old version does not match. No production authority is bound in this phase: a real source and its lifecycle rules remain a deferred integration dependency. The preview fixture is never an authority.
+
+Applied evidence must come from the authoritative successful operation log, be bound to the confirmed fingerprint, and not be future-dated.
 
 ## Future durable ledger
 
