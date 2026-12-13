@@ -42,7 +42,7 @@ final class AccountEntitlementController extends Controller
             'transition' => ['status' => $transition, 'expires_at' => $transitionEnd?->toISOString()],
             'features' => [
                 ...array_fill_keys($entitlements->implementedFeatures(), true),
-                ...array_fill_keys(['premium_templates', 'custom_accent'], $entitlements->hasEnforcedProAccess($coverage, $at)),
+                ...array_fill_keys(['premium_templates', 'custom_accent', 'custom_qr_colors', 'company_logo_in_qr'], $entitlements->hasEnforcedProAccess($coverage, $at)),
             ],
         ]))->response()->header('Cache-Control', 'private, no-store');
     }

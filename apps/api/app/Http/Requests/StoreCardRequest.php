@@ -39,6 +39,10 @@ class StoreCardRequest extends FormRequest
                 }
             }],
             'user_id' => ['missing'],
+            'qr_settings' => ['sometimes', 'required', 'array:foreground,background,include_logo', 'required_array_keys:foreground,background,include_logo'],
+            'qr_settings.foreground' => ['required_with:qr_settings', 'string', 'regex:/\A#[0-9a-fA-F]{6}\z/'],
+            'qr_settings.background' => ['required_with:qr_settings', 'string', 'regex:/\A#[0-9a-fA-F]{6}\z/'],
+            'qr_settings.include_logo' => ['required_with:qr_settings', 'boolean:strict'],
             'id' => ['missing'],
         ];
     }

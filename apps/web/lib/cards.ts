@@ -1,4 +1,5 @@
 import type { Appearance, ThemeSettings } from './card-appearance';
+import type { QrSettings } from './qr-settings';
 import { apiRequest } from './browser-api';
 export type CardSummary = { id: string; slug: string; display_name: string; job_title: string | null; company: string | null; is_published: boolean; archived_at: string | null; effective_archived: boolean };
 export type CardPage = { data: CardSummary[]; meta: { current_page: number; last_page: number; total: number } };
@@ -15,6 +16,7 @@ export type Card = CardSummary & {
   can_use_premium_appearance?: boolean;
   appearance_enforcement_enabled?: boolean;
   effective_appearance?: Appearance;
+  qr_settings?: QrSettings;
   bio: string | null;
   phone: string | null;
   email: string | null;

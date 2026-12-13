@@ -21,7 +21,7 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->statefulApi();
-        $middleware->trimStrings(except: ['theme_settings.accent']);
+        $middleware->trimStrings(except: ['theme_settings.accent', 'qr_settings.foreground', 'qr_settings.background']);
         $middleware->redirectGuestsTo(fn (Request $request): ?string => $request->is('api/*') ? null : route('login'));
         $middleware->web(replace: [
             Illuminate\Foundation\Http\Middleware\PreventRequestForgery::class => PreventRequestForgery::class,

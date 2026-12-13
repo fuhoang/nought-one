@@ -1,4 +1,7 @@
 import type { CSSProperties } from 'react';
+import { isHexColor as isCustomAccent, qrSettingsOf, type QrSettings } from './qr-settings';
+
+export { isCustomAccent };
 
 export const templates = [
   { key: 'minimal', label: 'Minimal', description: 'The original. Quiet details and generous space.' },
@@ -14,10 +17,6 @@ export type Appearance = { template_key: TemplateKey; theme_settings: ThemeSetti
 
 export function isPremiumTemplate(key: TemplateKey) {
   return key === 'editorial' || key === 'signature';
-}
-
-export function isCustomAccent(value: unknown): value is `#${string}` {
-  return typeof value === 'string' && value.length === 7 && /^#[0-9a-f]{6}$/i.test(value);
 }
 
 // Treat missing, older and unsupported API values as the original appearance.
@@ -62,10 +61,10 @@ export function appearanceAttributes({ template_key, theme_settings }: Appearanc
   return { 'data-template': template_key, 'data-mode': mode, 'data-accent': custom ? 'custom' : accent, style };
 }
 
-export type EditorAppearance = Appearance & { remove_promotional_branding: boolean };
+export type EditorAppearance = Appearance & { remove_promotional_branding: boolean; qr_settings: QrSettings };
 
-export function editorAppearanceOf(card?: Parameters<typeof appearanceOf>[0] & { remove_promotional_branding?: boolean }): EditorAppearance {
-  return { ...appearanceOf(card), remove_promotional_branding: card?.remove_promotional_branding === true };
+export function editorAppearanceOf(card?: Parameters<typeof appearanceOf>[0] & { remove_promotional_branding?: boolean; qr_settings?: unknown }): EditorAppearance {
+  return { ...appearanceOf(card), remove_promotional_branding: card?.remove_promotional_branding === true, qr_settings: qrSettingsOf(card?.qr_settings) };
 }
 
 export function safeWebsite(value: string | null | undefined): string | null {

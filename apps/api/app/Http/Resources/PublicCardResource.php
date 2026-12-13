@@ -3,6 +3,7 @@
 namespace App\Http\Resources;
 
 use App\Support\CardAppearance;
+use App\Support\CardQr;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -22,6 +23,7 @@ class PublicCardResource extends JsonResource
             'website' => $this->website,
             'location' => $this->location,
             ...CardAppearance::effective($this->resource),
+            'qr_settings' => CardQr::effective($this->resource),
             'assets' => PublicCardAssetResource::collection($this->whenLoaded('assets')),
             'links' => $this->whenLoaded('links', fn () => PublicCardLinkResource::collection($this->links->where('is_visible', true)->values())),
         ];
