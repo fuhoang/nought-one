@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\V1\AccountEntitlementController;
 use App\Http\Controllers\Api\V1\AppleWalletController;
 use App\Http\Controllers\Api\V1\BillingFixtureWebhookController;
+use App\Http\Controllers\Api\V1\BillingPlansController;
 use App\Http\Controllers\Api\V1\CardAnalyticsController;
 use App\Http\Controllers\Api\V1\CardArchiveController;
 use App\Http\Controllers\Api\V1\CardAssetController;
@@ -48,6 +49,10 @@ Route::prefix('v1')->group(function () {
 });
 
 Route::prefix('v1')->name('api.v1.')->group(function () {
+    Route::get('/billing/plans', BillingPlansController::class)
+        ->withoutMiddleware(EnsureFrontendRequestsAreStateful::class)
+        ->name('billing.plans');
+
     if (app()->environment('testing')) {
         Route::post('/billing/stripe/fixtures', BillingFixtureWebhookController::class)
             ->withoutMiddleware(EnsureFrontendRequestsAreStateful::class)
