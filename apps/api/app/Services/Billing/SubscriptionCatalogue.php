@@ -64,16 +64,17 @@ final class SubscriptionCatalogue
         $webhook = $settings['webhook_secret'] ?? null;
         $currency = $settings['currency'] ?? null;
         $prices = $settings['approved_pro_prices'] ?? null;
+        $otherMode = $mode === 'test' ? 'live' : 'test';
         if (! $this->matches($accountId, '/^acct_[a-zA-Z0-9]{1,95}$/D')
             || ! $this->matches($secret, '/^sk_'.$mode.'_[a-zA-Z0-9]+$/D')
             || ! $this->matches($webhook, '/^whsec_[a-zA-Z0-9]+$/D')
+            || $webhook === config('billing.stripe.'.$otherMode.'.webhook_secret')
             || ! in_array($currency, ['GBP', 'EUR', 'USD'], true)
             || ! is_array($prices) || count($prices) !== count(self::INTERVALS)) {
             return null;
         }
 
         $approved = [];
-        $otherMode = $mode === 'test' ? 'live' : 'test';
         foreach (self::INTERVALS as $interval) {
             $price = $prices[$interval] ?? null;
             if (! is_array($price)) {

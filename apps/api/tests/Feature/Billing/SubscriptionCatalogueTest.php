@@ -12,6 +12,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
@@ -60,9 +61,32 @@ class SubscriptionCatalogueTest extends TestCase
             ->assertJsonPath('plans.0.price', null)
             ->assertJsonPath('plans.1.price', ['amount_minor' => 123, 'currency' => 'GBP'])
             ->assertJsonPath('plans.2.price', ['amount_minor' => 456, 'currency' => 'GBP']);
-        foreach (['sk_live_Fictional', 'whsec_Fictional', 'acct_Fictional', 'price_liveMonth', 'price_liveYear', 'fixture-secret-private', 'fixture-account-private'] as $private) {
+        foreach (['sk_live_Fictional', 'whsec_testFictional', 'whsec_liveFictional', 'acct_Fictional', 'price_liveMonth', 'price_liveYear', 'fixture-secret-private', 'fixture-account-private'] as $private) {
             $this->assertStringNotContainsString($private, $response->getContent());
         }
+    }
+
+    #[DataProvider('stripeModes')]
+    public function test_webhook_signing_secrets_must_be_isolated_in_either_mode(string $mode): void
+    {
+        $this->configureStripe('test');
+        $this->configureStripe('live');
+        config(['billing.stripe.mode' => $mode]);
+        $catalogue = app(SubscriptionCatalogue::class);
+
+        $this->assertSame($mode, $catalogue->validatedStripeConfiguration()['mode'] ?? null);
+
+        config(['billing.stripe.live.webhook_secret' => config('billing.stripe.test.webhook_secret')]);
+        $this->assertNull($catalogue->validatedStripeConfiguration());
+        $this->getJson('/api/v1/billing/plans')->assertOk()
+            ->assertJsonPath('billing_available', false)
+            ->assertJsonPath('plans.1.price', null)
+            ->assertJsonPath('plans.2.price', null);
+    }
+
+    public static function stripeModes(): array
+    {
+        return ['test mode' => ['test'], 'live mode' => ['live']];
     }
 
     #[DataProvider('invalidSettings')]
@@ -85,6 +109,7 @@ class SubscriptionCatalogueTest extends TestCase
             'missing account' => ['live.account_id', null],
             'wrong mode key' => ['live.secret_key', 'sk_test_Fictional'],
             'missing webhook secret' => ['live.webhook_secret', null],
+            'malformed webhook secret' => ['live.webhook_secret', 'whsec_'],
             'unsupported currency' => ['live.currency', 'ZZZ'],
             'unapproved price' => ['live.approved_pro_prices.year', null],
             'bad identifier' => ['live.approved_pro_prices.month.price_id', 'prod_NotAPrice'],
@@ -133,6 +158,7 @@ class SubscriptionCatalogueTest extends TestCase
 
         $this->configureStripe('test');
         Http::fake();
+        Queue::fake();
         $tables = ['billing_customers', 'billing_subscriptions', 'billing_events', 'billing_periods', 'cards', 'card_retention_selections', 'account_entitlements'];
         $before = array_map(fn (string $table): array => DB::table($table)->get()->all(), $tables);
         $at = CarbonImmutable::parse('2030-01-01T00:00:00Z');
@@ -145,6 +171,7 @@ class SubscriptionCatalogueTest extends TestCase
         $this->assertPreflightRejected(409, $subscriber, self::SELECTION);
         $this->assertEquals($before, array_map(fn (string $table): array => DB::table($table)->get()->all(), $tables));
         Http::assertNothingSent();
+        Queue::assertNothingPushed();
     }
 
     private function assertPreflightRejected(int $status, ?User $actor, array $selection): void
@@ -165,7 +192,7 @@ class SubscriptionCatalogueTest extends TestCase
             'billing.stripe.'.$mode => [
                 'account_id' => 'acct_Fictional',
                 'secret_key' => 'sk_'.$mode.'_Fictional',
-                'webhook_secret' => 'whsec_Fictional',
+                'webhook_secret' => 'whsec_'.$mode.'Fictional',
                 'currency' => 'GBP',
                 'approved_pro_prices' => [
                     'month' => ['price_id' => 'price_'.$mode.'Month', 'amount_minor' => 123],
