@@ -6,16 +6,28 @@ return [
     'fixture_secret' => env('BILLING_FIXTURE_SECRET'),
     'fixture_account' => env('BILLING_FIXTURE_ACCOUNT'),
 
-    // Configuration validation only. There is no payment execution path in this slice.
+    'checkout_enabled' => env('BILLING_STRIPE_TEST_CHECKOUT_ENABLED', false),
+
     'stripe' => [
-        'enabled' => false,
+        'enabled' => in_array(env('APP_ENV'), ['local', 'testing'], true)
+            && env('BILLING_STRIPE_TEST_CHECKOUT_ENABLED', false) === true
+            && env('BILLING_STRIPE_MODE') === 'test',
         'mode' => env('BILLING_STRIPE_MODE'),
         'test' => [
             'account_id' => env('BILLING_STRIPE_TEST_ACCOUNT_ID'),
             'secret_key' => env('BILLING_STRIPE_TEST_SECRET_KEY'),
             'webhook_secret' => env('BILLING_STRIPE_TEST_WEBHOOK_SECRET'),
-            'currency' => null,
-            'approved_pro_prices' => [],
+            'currency' => env('BILLING_STRIPE_TEST_CURRENCY'),
+            'approved_pro_prices' => [
+                'month' => [
+                    'price_id' => env('BILLING_STRIPE_TEST_MONTH_PRICE'),
+                    'amount_minor' => filter_var(env('BILLING_STRIPE_TEST_MONTH_AMOUNT'), FILTER_VALIDATE_INT),
+                ],
+                'year' => [
+                    'price_id' => env('BILLING_STRIPE_TEST_YEAR_PRICE'),
+                    'amount_minor' => filter_var(env('BILLING_STRIPE_TEST_YEAR_AMOUNT'), FILTER_VALIDATE_INT),
+                ],
+            ],
         ],
         'live' => [
             'account_id' => env('BILLING_STRIPE_LIVE_ACCOUNT_ID'),
