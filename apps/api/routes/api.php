@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\V1\AccountEntitlementController;
 use App\Http\Controllers\Api\V1\AppleWalletController;
+use App\Http\Controllers\Api\V1\BillingCheckoutController;
 use App\Http\Controllers\Api\V1\BillingFixtureWebhookController;
 use App\Http\Controllers\Api\V1\BillingPlansController;
 use App\Http\Controllers\Api\V1\CardAnalyticsController;
@@ -52,6 +53,12 @@ Route::prefix('v1')->name('api.v1.')->group(function () {
     Route::get('/billing/plans', BillingPlansController::class)
         ->withoutMiddleware(EnsureFrontendRequestsAreStateful::class)
         ->name('billing.plans');
+
+    if (app()->environment('local', 'testing') && config('billing.checkout_enabled') === true) {
+        Route::post('/billing/checkout', BillingCheckoutController::class)
+            ->middleware(['auth:sanctum', EnsureCurrentSession::class, 'throttle:10,1'])
+            ->name('billing.checkout');
+    }
 
     if (app()->environment('testing')) {
         Route::post('/billing/stripe/fixtures', BillingFixtureWebhookController::class)
