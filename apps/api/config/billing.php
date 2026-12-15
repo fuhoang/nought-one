@@ -7,6 +7,8 @@ return [
     'fixture_account' => env('BILLING_FIXTURE_ACCOUNT'),
 
     'checkout_enabled' => env('BILLING_STRIPE_TEST_CHECKOUT_ENABLED', false),
+    'portal_enabled' => env('BILLING_STRIPE_TEST_PORTAL_ENABLED', false),
+    'portal_configuration' => env('BILLING_STRIPE_TEST_PORTAL_CONFIGURATION_ID'),
 
     'stripe' => [
         'enabled' => in_array(env('APP_ENV'), ['local', 'testing'], true)

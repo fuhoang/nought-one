@@ -5,6 +5,7 @@ use App\Http\Controllers\Api\V1\AppleWalletController;
 use App\Http\Controllers\Api\V1\BillingCheckoutController;
 use App\Http\Controllers\Api\V1\BillingFixtureWebhookController;
 use App\Http\Controllers\Api\V1\BillingPlansController;
+use App\Http\Controllers\Api\V1\BillingPortalController;
 use App\Http\Controllers\Api\V1\CardAnalyticsController;
 use App\Http\Controllers\Api\V1\CardArchiveController;
 use App\Http\Controllers\Api\V1\CardAssetController;
@@ -58,6 +59,12 @@ Route::prefix('v1')->name('api.v1.')->group(function () {
         Route::post('/billing/checkout', BillingCheckoutController::class)
             ->middleware(['auth:sanctum', EnsureCurrentSession::class, 'throttle:10,1'])
             ->name('billing.checkout');
+    }
+
+    if (app()->environment('local', 'testing') && config('billing.portal_enabled') === true) {
+        Route::post('/billing/portal', BillingPortalController::class)
+            ->middleware(['auth:sanctum', EnsureCurrentSession::class, 'throttle:10,1'])
+            ->name('billing.portal');
     }
 
     if (app()->environment('testing')) {
