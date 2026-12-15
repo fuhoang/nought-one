@@ -258,9 +258,68 @@ class TestCheckoutTest extends TestCase
         return [['expired', 200], ['complete', 409]];
     }
 
-    private function fakeStripe(string $interval, bool $customerTimeout = false, bool $wrongOwner = false, string $checkoutUrl = 'https://checkout.stripe.com/c/pay/cs_test_Fictional#fictional', ?\Closure $duringCustomer = null, string $retrievedStatus = 'open'): void
+    #[DataProvider('providerPriceFailures')]
+    public function test_invalid_provider_price_does_not_reserve_or_create_stripe_objects(?array $overrides): void
     {
-        Http::fake(function (Request $request) use ($interval, &$customerTimeout, $wrongOwner, $checkoutUrl, &$duringCustomer, $retrievedStatus) {
+        $this->fakeStripe('month', priceOverrides: $overrides);
+        $this->actingAs(User::factory()->create(), 'web')
+            ->postJson(self::ENDPOINT, self::SELECTION)->assertServiceUnavailable();
+        $this->assertDatabaseCount('test_checkouts', 0);
+        Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+
+        $this->postJson(self::ENDPOINT, self::SELECTION)->assertOk();
+        $this->assertDatabaseCount('test_checkouts', 1);
+    }
+
+    public static function providerPriceFailures(): array
+    {
+        return [
+            'inactive' => [['active' => false]],
+            'amount' => [['unit_amount' => 200]],
+            'currency' => [['currency' => 'usd']],
+            'interval' => [['recurring' => ['interval' => 'year']]],
+            'timeout' => [null],
+        ];
+    }
+
+    public function test_configuration_change_during_price_validation_creates_no_reservation(): void
+    {
+        $this->fakeStripe('month', duringPrice: function (): void {
+            config(['billing.stripe.test.approved_pro_prices.month.amount_minor' => 200]);
+        });
+        $this->actingAs(User::factory()->create(), 'web')
+            ->postJson(self::ENDPOINT, self::SELECTION)->assertServiceUnavailable();
+        $this->assertDatabaseCount('test_checkouts', 0);
+        Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+    }
+
+    public function test_invalid_replacement_price_preserves_expired_reservation(): void
+    {
+        $invalidPrice = false;
+        $this->fakeStripe('month', retrievedStatus: 'expired', duringPrice: function () use (&$invalidPrice): array {
+            return $invalidPrice ? ['active' => false] : [];
+        });
+        $this->actingAs(User::factory()->create(), 'web')
+            ->postJson(self::ENDPOINT, self::SELECTION)->assertOk();
+        $slot = DB::table('test_checkouts')->first();
+        $invalidPrice = true;
+        $this->postJson(self::ENDPOINT, self::SELECTION)->assertServiceUnavailable();
+        $this->assertEquals($slot, DB::table('test_checkouts')->first());
+        $this->assertCount(2, Http::recorded(fn (Request $request) => $request->method() === 'POST'));
+    }
+
+    private function monthPrice(): array
+    {
+        return [
+            'id' => 'price_Month', 'livemode' => false, 'active' => true, 'type' => 'recurring',
+            'currency' => 'gbp', 'unit_amount' => 100, 'billing_scheme' => 'per_unit',
+            'recurring' => ['interval' => 'month', 'interval_count' => 1, 'usage_type' => 'licensed'],
+        ];
+    }
+
+    private function fakeStripe(string $interval, bool $customerTimeout = false, bool $wrongOwner = false, string $checkoutUrl = 'https://checkout.stripe.com/c/pay/cs_test_Fictional#fictional', ?\Closure $duringCustomer = null, string $retrievedStatus = 'open', ?array $priceOverrides = [], ?\Closure $duringPrice = null): void
+    {
+        Http::fake(function (Request $request) use ($interval, &$customerTimeout, $wrongOwner, $checkoutUrl, &$duringCustomer, $retrievedStatus, &$priceOverrides, $duringPrice) {
             $this->assertTrue($request->hasHeader('Authorization', 'Bearer sk_test_Fictional'));
             $this->assertSame('api.stripe.com', parse_url($request->url(), PHP_URL_HOST));
             $path = parse_url($request->url(), PHP_URL_PATH);
@@ -271,12 +330,17 @@ class TestCheckoutTest extends TestCase
 
             $price = $interval === 'month' ? 'price_Month' : 'price_Year';
             if ($path === '/v1/prices/'.$price) {
-                return Http::response([
-                    'id' => $price, 'livemode' => false, 'active' => true, 'type' => 'recurring',
-                    'currency' => 'gbp', 'unit_amount' => $interval === 'month' ? 100 : 1000,
-                    'billing_scheme' => 'per_unit',
-                    'recurring' => ['interval' => $interval, 'interval_count' => 1, 'usage_type' => 'licensed'],
-                ]);
+                $overrides = $priceOverrides;
+                $priceOverrides = [];
+                if ($overrides === null) {
+                    throw new ConnectionException('fictional Price lookup timeout');
+                }
+
+                return Http::response(array_replace_recursive($this->monthPrice(), [
+                    'id' => $price,
+                    'unit_amount' => $interval === 'month' ? 100 : 1000,
+                    'recurring' => ['interval' => $interval],
+                ], $overrides, $duringPrice?->__invoke() ?? []));
             }
 
             $reservation = DB::table('test_checkouts')->first();

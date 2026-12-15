@@ -4,6 +4,7 @@ namespace App\Services\Billing;
 
 use App\Models\User;
 use Carbon\CarbonImmutable;
+use Closure;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Str;
@@ -23,37 +24,54 @@ final class TestCheckout
         abort_unless(config('billing.stripe.mode') === 'test', 503);
 
         $approved = $this->preflight->prepare($actor, $selection, CarbonImmutable::now());
+        $configuration = $this->catalogue->validatedStripeConfiguration();
+        abort_unless(($configuration['mode'] ?? null) === 'test', 503);
+        $secret = config('billing.stripe.test.secret_key');
+        $recheck = function () use ($actor, $selection, $approved, $configuration, $secret): void {
+            abort_unless($this->preflight->prepare($actor, $selection, CarbonImmutable::now()) === $approved
+                && $this->catalogue->validatedStripeConfiguration() === $configuration
+                && config('billing.stripe.test.secret_key') === $secret, 503);
+        };
+
         $account = $this->stripe->request('/account');
         abort_unless(($account['id'] ?? null) === $approved['provider_account_id'], 503);
 
-        $row = $this->reserve($actor, $selection);
-        abort_unless($row->stripe_account === $approved['provider_account_id'], 409);
+        $row = $this->slot($actor)->first();
+        abort_if($row !== null && $row->stripe_account !== $approved['provider_account_id'], 409);
 
-        if ($row->session_id !== null) {
+        if ($row?->session_id !== null) {
             $session = $this->stripe->request('/checkout/sessions/'.$row->session_id);
             $this->validateSession($session, $row, $row->customer_id);
             abort_unless($session['id'] === $row->session_id, 503);
 
             if ($session['status'] !== 'expired') {
                 abort_unless($row->price_id === $approved['price_id'], 409);
+                $recheck();
 
                 return $this->checkoutResponse($session);
             }
+        } elseif ($row !== null) {
+            $this->checkPending($row, $approved);
+        }
 
+        $this->validatePrice($approved, $configuration);
+        $recheck();
+
+        if ($row === null) {
+            $row = $this->reserve($actor, $approved, $recheck);
+        } elseif ($row->session_id !== null) {
             $this->slot($actor)->where('attempt_id', $row->attempt_id)->update(
                 $this->newAttempt($approved['price_id'])
             );
             $row = $this->slot($actor)->first();
-            abort_if($row === null || $row->session_id !== null, 409);
         }
 
-        abort_unless($row->price_id === $approved['price_id'], 409, 'Another Checkout selection is reserved.');
-        abort_if(time() >= $row->expires_at - 3600, 409, 'Checkout requires reconciliation.');
-
-        $this->validatePrice($approved);
+        abort_unless($row !== null && $row->stripe_account === $approved['provider_account_id'], 409);
+        $this->checkPending($row, $approved);
+        $recheck();
         $customerId = $row->customer_id ?? $this->createCustomer($actor, $row);
 
-        $this->preflight->prepare($actor, $selection, CarbonImmutable::now());
+        $recheck();
         abort_if(time() >= $row->expires_at - 3600, 409, 'Checkout requires reconciliation.');
         $session = $this->stripe->request('/checkout/sessions', [
             'mode' => 'subscription',
@@ -71,13 +89,19 @@ final class TestCheckout
         return $this->checkoutResponse($session);
     }
 
-    private function reserve(User $actor, array $selection): stdClass
+    private function checkPending(stdClass $row, array $approved): void
+    {
+        abort_unless($row->price_id === $approved['price_id'], 409, 'Another Checkout selection is reserved.');
+        abort_if(time() >= $row->expires_at - 3600, 409, 'Checkout requires reconciliation.');
+    }
+
+    private function reserve(User $actor, array $approved, Closure $recheck): stdClass
     {
         $connection = $actor->getConnection();
 
-        return $connection->transaction(function () use ($actor, $selection): stdClass {
+        return $connection->transaction(function () use ($actor, $approved, $recheck): stdClass {
             abort_unless(User::on($actor->getConnectionName())->whereKey($actor->getKey())->lockForUpdate()->first(), 401);
-            $approved = $this->preflight->prepare($actor, $selection, CarbonImmutable::now());
+            $recheck();
             $row = $this->slot($actor)->first();
 
             if ($row === null) {
@@ -108,10 +132,8 @@ final class TestCheckout
         return $actor->getConnection()->table('test_checkouts')->where('user_id', $actor->getKey());
     }
 
-    private function validatePrice(array $approved): void
+    private function validatePrice(array $approved, array $configuration): void
     {
-        $configuration = $this->catalogue->validatedStripeConfiguration();
-        abort_unless(($configuration['mode'] ?? null) === 'test', 503);
         $price = $this->stripe->request('/prices/'.$approved['price_id']);
         abort_unless(($price['id'] ?? null) === $approved['price_id']
             && ($price['livemode'] ?? null) === false
