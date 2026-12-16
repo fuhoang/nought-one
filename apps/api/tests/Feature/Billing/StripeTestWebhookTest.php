@@ -36,6 +36,7 @@ class StripeTestWebhookTest extends TestCase
     protected function tearDown(): void
     {
         // Only the isolated test database may discard webhook evidence.
+        DB::table('stripe_test_checkout_associations')->delete();
         DB::table('stripe_test_webhook_events')->delete();
         DB::table('billing_customers')->where('test_webhook_owned', true)->delete();
         parent::tearDown();
@@ -130,6 +131,19 @@ class StripeTestWebhookTest extends TestCase
     {
         $this->enable();
         $owner = $this->checkout($interval);
+        $completion = $this->completion($owner);
+        if ($interval === 'year') {
+            $completion['data']['object']['line_items'] = [
+                'object' => 'list', 'has_more' => false,
+                'data' => [['quantity' => 1, 'price' => $this->price('year')]],
+            ];
+        }
+        $this->deliver($completion)->assertNoContent();
+        $this->deliver($completion)->assertNoContent();
+        $this->deliver(array_replace($completion, ['id' => 'evt_completionAgain']))->assertNoContent();
+        $this->assertDatabaseCount('stripe_test_checkout_associations', 1);
+        $this->assertDatabaseCount('billing_subscriptions', 0);
+        $this->assertNull($owner->accountEntitlement()->first());
         $start = now()->subDay()->timestamp;
         $end = $start + $days * 86400;
         $first = $this->invoice(start: $start, interval: $interval);
@@ -160,19 +174,28 @@ class StripeTestWebhookTest extends TestCase
         $this->deliver($first)->assertServiceUnavailable();
         $this->assertDatabaseCount('billing_periods', 0);
 
+        $completion = $this->completion($owner);
+        $this->deliver($completion)->assertServiceUnavailable();
         DB::table('test_checkouts')->where('user_id', $owner->id)->update(['session_id' => 'cs_test_ready']);
+        $this->deliver($first)->assertServiceUnavailable();
+        $this->assertNull($owner->accountEntitlement()->first());
         $body = json_encode($first, JSON_THROW_ON_ERROR);
         $this->requestBody($body.' ', $this->signature($body.' ', now()->timestamp))->assertConflict();
         $this->travelTo(now()->addHour());
+        $this->artisan('billing:replay-test-webhook', ['event' => 'evt_completion'])->expectsOutput('applied')->assertSuccessful();
+        $this->assertNull($owner->accountEntitlement()->first());
         $this->artisan('billing:replay-test-webhook', ['event' => 'evt_first'])->expectsOutput('applied')->assertSuccessful();
         $this->deliver($first)->assertNoContent();
         $this->assertDatabaseHas('stripe_test_webhook_events', ['provider_event_id' => 'evt_first', 'outcome' => 'applied']);
+        $this->assertDatabaseCount('billing_periods', 1);
     }
 
     public function test_cross_account_and_legacy_mappings_cannot_grant_coverage(): void
     {
         $this->enable();
         $owner = $this->checkout(account: 'acct_other');
+        $completion = $this->completion($owner);
+        $this->deliver($completion)->assertConflict();
         $this->deliver($this->invoice())->assertServiceUnavailable();
         DB::table('test_checkouts')->update(['stripe_account' => 'acct_webhook']);
         DB::table('billing_customers')->insert([
@@ -180,6 +203,7 @@ class StripeTestWebhookTest extends TestCase
             'provider_account_id' => 'acct_webhook', 'provider_customer_id' => 'cus_owner',
         ]);
         $this->deliver($this->invoice())->assertConflict();
+        $this->deliver($completion)->assertConflict();
         $this->assertDatabaseCount('billing_subscriptions', 0);
         $this->assertNull($owner->accountEntitlement()->first());
     }
@@ -187,14 +211,11 @@ class StripeTestWebhookTest extends TestCase
     public function test_subscription_cannot_be_claimed_by_another_checkout_customer(): void
     {
         $this->enable();
-        $this->checkout();
+        $owner = $this->checkout();
+        $this->deliver($this->completion($owner))->assertNoContent();
         $this->deliver($this->invoice())->assertNoContent();
-        $other = User::factory()->create();
-        DB::table('test_checkouts')->insert([
-            'user_id' => $other->id, 'stripe_account' => 'acct_webhook', 'customer_id' => 'cus_other',
-            'attempt_id' => (string) Str::uuid(), 'price_id' => 'price_month',
-            'session_id' => 'cs_test_other', 'expires_at' => now()->addHour()->timestamp,
-        ]);
+        $other = $this->checkout(session: 'cs_test_other', customer: 'cus_other');
+        $this->deliver($this->completion($other, 'claimCompletion'))->assertConflict();
         $claim = $this->invoice('claim');
         $claim['data']['object']['customer'] = 'cus_other';
         $this->deliver($claim)->assertConflict();
@@ -215,6 +236,85 @@ class StripeTestWebhookTest extends TestCase
         $this->assertDatabaseCount('test_checkouts', 1);
     }
 
+    #[TestWith(['wrong_account', 422])]
+    #[TestWith(['wrong_customer', 409])]
+    #[TestWith(['wrong_session', 409])]
+    #[TestWith(['wrong_attempt', 409])]
+    #[TestWith(['wrong_price', 409])]
+    #[TestWith(['missing_reservation', 503])]
+    #[TestWith(['live_object', 422])]
+    #[TestWith(['invalid_subscription', 422])]
+    #[TestWith(['wrong_mode', 422])]
+    #[TestWith(['incomplete_session', 422])]
+    #[TestWith(['forged_redirect', 400])]
+    public function test_checkout_completion_requires_exact_signed_reservation_evidence(string $case, int $status): void
+    {
+        $this->enable();
+        $owner = $this->checkout();
+        $completion = $this->completion($owner);
+        $session = &$completion['data']['object'];
+        match ($case) {
+            'wrong_account' => $completion['account'] = 'acct_other',
+            'wrong_customer' => $session['customer'] = 'cus_other',
+            'wrong_session' => $session['id'] = 'cs_test_unrelated',
+            'wrong_attempt' => $session['client_reference_id'] = (string) Str::uuid(),
+            'wrong_price' => $session['line_items'] = [
+                'object' => 'list', 'has_more' => false,
+                'data' => [['quantity' => 1, 'price' => $this->price('year')]],
+            ],
+            'missing_reservation' => DB::table('test_checkouts')->where('user_id', $owner->id)->delete(),
+            'live_object' => $session['livemode'] = true,
+            'invalid_subscription' => $session['subscription'] = null,
+            'wrong_mode' => $session['mode'] = 'payment',
+            'incomplete_session' => $session['status'] = 'open',
+            default => null,
+        };
+        if ($case === 'forged_redirect') {
+            $this->postJson(self::PATH.'?session_id=cs_test_ready', $completion)->assertStatus($status);
+        } else {
+            $this->deliver($completion)->assertStatus($status);
+        }
+        $this->assertDatabaseCount('stripe_test_checkout_associations', 0);
+        $this->assertDatabaseCount('billing_subscriptions', 0);
+        $this->assertNull($owner->accountEntitlement()->first());
+    }
+
+    public function test_a_session_cannot_be_reassigned_to_an_unrelated_paid_subscription(): void
+    {
+        $this->enable();
+        $owner = $this->checkout();
+        $this->deliver($this->completion($owner))->assertNoContent();
+        $this->deliver($this->completion($owner, 'conflict', subscription: 'sub_unrelated'))->assertConflict();
+        $unrelated = $this->invoice();
+        $unrelated['data']['object']['subscription'] = 'sub_unrelated';
+        $unrelated['data']['object']['lines']['data'][0]['subscription'] = 'sub_unrelated';
+        $this->deliver($unrelated)->assertServiceUnavailable();
+        $this->artisan('billing:replay-test-webhook', ['event' => 'evt_first'])->expectsOutput('pending')->assertFailed();
+        $this->assertDatabaseCount('stripe_test_checkout_associations', 1);
+        $this->assertDatabaseHas('stripe_test_checkout_associations', [
+            'provider_session_id' => 'cs_test_ready', 'provider_subscription_id' => 'sub_owner',
+        ]);
+        $this->assertDatabaseCount('billing_periods', 0);
+        $this->assertNull($owner->accountEntitlement()->first());
+    }
+
+    public function test_completion_rolls_back_when_its_receipt_cannot_be_marked_applied(): void
+    {
+        $this->enable();
+        $owner = $this->checkout();
+        DB::statement("ALTER TABLE stripe_test_webhook_events ADD CONSTRAINT simulated_outcome_failure CHECK (outcome <> 'applied') NOT VALID");
+        try {
+            $this->deliver($this->completion($owner))->assertServiceUnavailable();
+            $this->assertDatabaseCount('stripe_test_checkout_associations', 0);
+            $this->assertDatabaseHas('stripe_test_webhook_events', ['provider_event_id' => 'evt_completion', 'outcome' => 'pending']);
+        } finally {
+            DB::statement('ALTER TABLE stripe_test_webhook_events DROP CONSTRAINT simulated_outcome_failure');
+        }
+        $this->artisan('billing:replay-test-webhook', ['event' => 'evt_completion'])->expectsOutput('applied')->assertSuccessful();
+        $this->assertDatabaseCount('stripe_test_checkout_associations', 1);
+        $this->assertNull($owner->accountEntitlement()->first());
+    }
+
     public function test_unpaid_lifecycle_cannot_provision_and_cancellation_preserves_paid_coverage(): void
     {
         $this->enable();
@@ -226,6 +326,7 @@ class StripeTestWebhookTest extends TestCase
         $this->deliver($unpaid)->assertServiceUnavailable();
         $this->assertNull($owner->accountEntitlement()->first());
 
+        $this->deliver($this->completion($owner))->assertNoContent();
         $this->deliver($this->invoice())->assertNoContent();
         $end = $owner->accountEntitlement()->firstOrFail()->paid_through_at->timestamp;
         $this->deliver($this->invoice('failed', $end, paid: false))->assertNoContent();
@@ -244,10 +345,14 @@ class StripeTestWebhookTest extends TestCase
     public function test_conflicting_invoice_rolls_back_provisioning(): void
     {
         $this->enable();
-        $this->checkout();
+        $owner = $this->checkout();
+        $this->deliver($this->completion($owner))->assertNoContent();
         $this->deliver($this->invoice())->assertNoContent();
+        $otherOwner = $this->checkout(session: 'cs_test_other', customer: 'cus_other');
+        $this->deliver($this->completion($otherOwner, 'otherCompletion', subscription: 'sub_other'))->assertNoContent();
         $other = $this->invoice();
         $other['id'] = 'evt_other';
+        $other['data']['object']['customer'] = 'cus_other';
         $other['data']['object']['subscription'] = 'sub_other';
         $other['data']['object']['lines']['data'][0]['subscription'] = 'sub_other';
         $this->deliver($other)->assertConflict();
@@ -259,7 +364,8 @@ class StripeTestWebhookTest extends TestCase
     public function test_database_write_failure_leaves_replayable_evidence(): void
     {
         $this->enable();
-        $this->checkout();
+        $owner = $this->checkout();
+        $this->deliver($this->completion($owner))->assertNoContent();
         DB::statement('ALTER TABLE billing_periods ADD CONSTRAINT simulated_write_failure CHECK (false) NOT VALID');
         try {
             $this->deliver($this->invoice())->assertServiceUnavailable();
@@ -274,22 +380,30 @@ class StripeTestWebhookTest extends TestCase
         $this->assertDatabaseCount('billing_periods', 1);
     }
 
-    public function test_concurrent_delivery_and_replay_wait_for_owner_then_apply_once(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_concurrent_delivery_and_replay_wait_for_owner_then_apply_once(bool $concurrentCompletion): void
     {
         $this->enable();
-        $owner = $this->checkout(session: null);
+        $owner = $this->checkout();
         $event = $this->invoice();
         $this->deliver($event)->assertServiceUnavailable();
-        DB::table('test_checkouts')->update(['session_id' => 'cs_test_ready']);
+        $completion = $this->completion($owner);
+        if (! $concurrentCompletion) {
+            $this->deliver($completion)->assertNoContent();
+        }
+        $deliveries = $concurrentCompletion
+            ? ['completion' => $completion, 'duplicate-completion' => $completion, 'delivery' => $event]
+            : ['delivery' => $event, 'replay' => $event];
 
         $workers = [];
         DB::beginTransaction();
         try {
             User::query()->lockForUpdate()->findOrFail($owner->id);
-            foreach (['delivery', 'replay'] as $kind) {
+            foreach ($deliveries as $kind => $delivery) {
                 $name = 'test-webhook-'.$kind.'-'.Str::random(12);
-                $worker = $this->worker($name, $kind, $event);
-                $workers[] = $worker;
+                $worker = $this->worker($name, $kind, $delivery);
+                $workers[$kind] = $worker;
                 $deadline = hrtime(true) + 10_000_000_000;
                 do {
                     DB::selectOne('select pg_stat_clear_snapshot()');
@@ -303,12 +417,18 @@ class StripeTestWebhookTest extends TestCase
             }
             $this->assertDatabaseCount('billing_periods', 0);
             DB::commit();
-            foreach ($workers as $worker) {
+            foreach ($workers as $kind => $worker) {
                 $worker->wait();
                 $this->assertTrue($worker->isSuccessful(), $worker->getErrorOutput());
-                $this->assertSame('applied', $worker->getOutput());
+                if ($kind === 'delivery' && $concurrentCompletion) {
+                    $this->assertContains($worker->getOutput(), ['applied', 'pending']);
+                } else {
+                    $this->assertSame('applied', $worker->getOutput());
+                }
             }
-            $this->assertDatabaseCount('stripe_test_webhook_events', 1);
+            $this->deliver($event)->assertNoContent();
+            $this->assertDatabaseCount('stripe_test_webhook_events', 2);
+            $this->assertDatabaseCount('stripe_test_checkout_associations', 1);
             $this->assertDatabaseCount('billing_periods', 1);
             $this->assertDatabaseCount('account_entitlements', 1);
         } finally {
@@ -393,16 +513,28 @@ class StripeTestWebhookTest extends TestCase
         Route::prefix('api')->middleware('api')->group(base_path('routes/api.php'));
     }
 
-    private function checkout(string $interval = 'month', string $account = 'acct_webhook', ?string $session = 'cs_test_ready'): User
+    private function checkout(string $interval = 'month', string $account = 'acct_webhook', ?string $session = 'cs_test_ready', string $customer = 'cus_owner'): User
     {
         $owner = User::factory()->create();
         DB::table('test_checkouts')->insert([
-            'user_id' => $owner->id, 'stripe_account' => $account, 'customer_id' => 'cus_owner',
+            'user_id' => $owner->id, 'stripe_account' => $account, 'customer_id' => $customer,
             'attempt_id' => (string) Str::uuid(), 'price_id' => 'price_'.$interval,
             'session_id' => $session, 'expires_at' => now()->addHour()->timestamp,
         ]);
 
         return $owner;
+    }
+
+    private function completion(User $owner, string $name = 'completion', string $subscription = 'sub_owner'): array
+    {
+        $checkout = DB::table('test_checkouts')->where('user_id', $owner->id)->first();
+
+        return $this->event($name, 'checkout.session.completed', now()->timestamp, [
+            'id' => $checkout->session_id ?? 'cs_test_ready', 'object' => 'checkout.session',
+            'mode' => 'subscription', 'status' => 'complete', 'payment_status' => 'paid',
+            'customer' => $checkout->customer_id, 'client_reference_id' => $checkout->attempt_id,
+            'subscription' => $subscription,
+        ]);
     }
 
     private function invoice(string $name = 'first', ?int $start = null, string $interval = 'month', bool $paid = true): array

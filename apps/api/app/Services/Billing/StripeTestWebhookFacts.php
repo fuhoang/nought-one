@@ -2,6 +2,8 @@
 
 namespace App\Services\Billing;
 
+use Illuminate\Support\Str;
+
 final class StripeTestWebhookFacts
 {
     public function normalize(array $event): array
@@ -13,12 +15,34 @@ final class StripeTestWebhookFacts
         $event['customer'] = $object['customer'];
 
         return match ($event['type']) {
+            'checkout.session.completed' => $event + $this->checkout($object),
             'customer.subscription.created', 'customer.subscription.updated',
             'customer.subscription.deleted' => $event + $this->subscription($object, $event['type']),
             'invoice.paid', 'invoice.payment_succeeded',
             'invoice.payment_failed' => $event + $this->invoice($object, $event['type']),
             default => abort(422),
         };
+    }
+
+    private function checkout(array $object): array
+    {
+        $session = $object['id'] ?? null;
+        $attempt = $object['client_reference_id'] ?? null;
+        abort_unless(($object['object'] ?? null) === 'checkout.session'
+            && ($object['mode'] ?? null) === 'subscription'
+            && ($object['status'] ?? null) === 'complete'
+            && is_string($session) && preg_match('/^cs_test_[A-Za-z0-9]{1,200}$/D', $session)
+            && is_string($attempt) && Str::isUuid($attempt)
+            && StripeTestWebhookVerifier::identifier($object['subscription'] ?? null, 'sub'), 422);
+
+        $fact = ['session' => $session, 'attempt' => $attempt, 'subscription' => $object['subscription']];
+        if (array_key_exists('line_items', $object)) {
+            $item = $this->singleItem($object['line_items']);
+            abort_unless(($item['quantity'] ?? null) === 1, 422);
+            $fact['terms'] = $this->approvedPrice($item['price'] ?? null);
+        }
+
+        return $fact;
     }
 
     private function subscription(array $object, string $type): array

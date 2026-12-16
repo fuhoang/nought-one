@@ -151,10 +151,15 @@ final class BillingReconciliation
         }
 
         $fact = json_decode($receipt->facts, true, flags: JSON_THROW_ON_ERROR);
-        $this->webhookFacts->assertApprovedTerms($fact['terms']);
+        if (isset($fact['terms'])) {
+            $this->webhookFacts->assertApprovedTerms($fact['terms']);
+        }
         $mapping = ['stripe_account' => $fact['account'], 'customer_id' => $fact['customer']];
         $ownerId = $connection->table('test_checkouts')->where($mapping)->value('user_id');
         if ($ownerId === null) {
+            abort_if(isset($fact['session']) && $connection->table('test_checkouts')
+                ->where('session_id', $fact['session'])->exists(), 409);
+
             return 'pending';
         }
 
@@ -176,18 +181,45 @@ final class BillingReconciliation
                 ->where('user_id', '!=', $ownerId)->exists(), 409);
             $subscription = $connection->table('billing_subscriptions')
                 ->where('provider_subscription_id', $fact['subscription'])->first();
+            $price = isset($fact['session']) ? $checkout->price_id : $fact['price'];
             abort_if($customer !== null && (! $customer->test_webhook_owned
                 || $customer->provider_account_id !== $fact['account']
                 || $customer->provider_customer_id !== $fact['customer']), 409);
             abort_if($subscription !== null && ($subscription->billing_customer_id !== $customer?->id
-                || $subscription->provider_price_id !== $fact['price']), 409);
+                || $subscription->provider_price_id !== $price), 409);
 
-            if ($subscription === null) {
-                if (($fact['paid'] ?? false) !== true || $checkout->session_id === null) {
+            $identity = [
+                'provider_account_id' => $fact['account'], 'provider_customer_id' => $fact['customer'],
+                'user_id' => $ownerId, 'provider_subscription_id' => $fact['subscription'],
+                'provider_price_id' => $price,
+            ];
+            $associations = $connection->table('stripe_test_checkout_associations');
+            $association = (clone $associations)->where('provider_subscription_id', $fact['subscription'])->first();
+            if ($association !== null) {
+                foreach ($identity as $field => $value) {
+                    abort_unless($association->{$field} === $value, 409);
+                }
+            }
+
+            $at = CarbonImmutable::now('UTC');
+            if (isset($fact['session'])) {
+                if (! $this->recordCheckoutAssociation($associations, $checkout, $association, $identity, $fact)) {
                     return 'pending';
                 }
-                abort_unless(preg_match('/^cs_test_[A-Za-z0-9]{1,200}$/D', $checkout->session_id)
-                    && $checkout->price_id === $fact['price'], 409);
+
+                $ledger->update(['outcome' => 'applied', 'processed_at' => $at->toIso8601String()]);
+
+                return 'applied';
+            }
+
+            if ($association === null) {
+                return 'pending';
+            }
+
+            if ($subscription === null) {
+                if (($fact['paid'] ?? false) !== true) {
+                    return 'pending';
+                }
                 if ($customer === null) {
                     $customerId = (string) Str::uuid();
                     $inserted = $connection->table('billing_customers')->insertOrIgnore($customerIdentity + [
@@ -206,7 +238,6 @@ final class BillingReconciliation
                 $subscription = (object) ['id' => $subscriptionId, 'billing_customer_id' => $customerId];
             }
 
-            $at = CarbonImmutable::now('UTC');
             $outcome = 'applied';
             if (isset($fact['invoice'])) {
                 $this->recordPeriod($connection, $subscription->id, $fact);
@@ -218,6 +249,34 @@ final class BillingReconciliation
 
             return $outcome;
         }, 3);
+    }
+
+    private function recordCheckoutAssociation(Builder $associations, object $checkout, ?object $association, array $identity, array $fact): bool
+    {
+        if ($association !== null) {
+            abort_unless($association->provider_session_id === $fact['session']
+                && $association->checkout_attempt_id === $fact['attempt']
+                && ($fact['terms']['id'] ?? $identity['provider_price_id']) === $identity['provider_price_id'], 409);
+
+            return true;
+        }
+
+        abort_unless($checkout->attempt_id === $fact['attempt']
+            && ($fact['terms']['id'] ?? $checkout->price_id) === $checkout->price_id
+            && in_array($checkout->price_id, [
+                config('billing.stripe.test.approved_pro_prices.month.price_id'),
+                config('billing.stripe.test.approved_pro_prices.year.price_id'),
+            ], true), 409);
+        if ($checkout->session_id === null) {
+            return false;
+        }
+        abort_unless($checkout->session_id === $fact['session'], 409);
+        $inserted = $associations->insertOrIgnore($identity + [
+            'provider_session_id' => $fact['session'], 'checkout_attempt_id' => $fact['attempt'],
+        ]);
+        abort_unless($inserted === 1, 409);
+
+        return true;
     }
 
     private function recordPeriod(Connection $connection, string $subscriptionId, array $fact): void
