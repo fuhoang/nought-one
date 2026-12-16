@@ -46,7 +46,7 @@ return Application::configure(basePath: dirname(__DIR__))
             }
 
             $cardList = request()->isMethodSafe() && request()->is('api/v1/cards');
-            if (request()->is('api/v1/billing/portal') || $walletIssue || $cardList || request()->is('forgot-password', 'reset-password', 'email/*', 'api/v1/me/entitlements', 'api/v1/me/retention-selections', 'api/v1/cards/swap', 'api/v1/cards/*/analytics', 'api/v1/cards/*/archive', 'api/v1/wallet/*', 'api/v1/public/cards/*', 'api/v1/public/wallet/qr', 'api/v1/public/wallet/qr/*')) {
+            if (request()->is('api/v1/billing/portal', 'api/v1/billing/stripe/webhook') || $walletIssue || $cardList || request()->is('forgot-password', 'reset-password', 'email/*', 'api/v1/me/entitlements', 'api/v1/me/retention-selections', 'api/v1/cards/swap', 'api/v1/cards/*/analytics', 'api/v1/cards/*/archive', 'api/v1/wallet/*', 'api/v1/public/cards/*', 'api/v1/public/wallet/qr', 'api/v1/public/wallet/qr/*')) {
                 $response->headers->set('Cache-Control', 'private, no-store');
             }
 

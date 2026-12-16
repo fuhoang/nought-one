@@ -6,11 +6,16 @@ use App\Models\AccountEntitlement;
 use App\Models\User;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Connection;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 final class BillingReconciliation
 {
-    public function __construct(private StripeFixtureVerifier $verifier) {}
+    public function __construct(
+        private StripeFixtureVerifier $verifier,
+        private StripeTestWebhookFacts $webhookFacts,
+    ) {}
 
     /**
      * Apply one subscription's signed fixture deliveries atomically, including any missed events.
@@ -34,6 +39,7 @@ final class BillingReconciliation
         $connection = DB::connection();
         $mapping = $connection->table('billing_customers')
             ->where('provider_account_id', $first['account'])
+            ->where('test_webhook_owned', false)
             ->where('provider_customer_id', $first['customer'])->first(['id', 'user_id']);
         abort_if($mapping === null, 422, 'Untrusted billing mapping.');
 
@@ -43,6 +49,7 @@ final class BillingReconciliation
             abort_if($owner === null, 422, 'Untrusted billing mapping.');
             $customer = $connection->table('billing_customers')->where('id', $mapping->id)
                 ->where('user_id', $owner->id)->where('provider_account_id', $first['account'])
+                ->where('test_webhook_owned', false)
                 ->where('provider_customer_id', $first['customer'])
                 ->lockForUpdate()->first(['id']);
             abort_if($customer === null, 422, 'Untrusted billing mapping.');
@@ -100,6 +107,116 @@ final class BillingReconciliation
             }
 
             return $result;
+        }, 3);
+    }
+
+    /**
+     * Persist verified evidence before applying it. Stripe retries with a fresh
+     * signature can resume pending work without relying on the original signature.
+     */
+    public function reconcileTestWebhook(array $fact, string $fingerprint): string
+    {
+        abort_unless(StripeTestWebhookVerifier::enabled(), 404);
+        $connection = DB::connection();
+        $identity = ['provider_account_id' => $fact['account'], 'provider_event_id' => $fact['event']];
+        $connection->table('stripe_test_webhook_events')->insertOrIgnore($identity + [
+            'fingerprint' => $fingerprint,
+            'facts' => json_encode($fact, JSON_THROW_ON_ERROR),
+            'received_at' => CarbonImmutable::now('UTC')->toIso8601String(),
+        ]);
+        $ledger = $connection->table('stripe_test_webhook_events')->where($identity);
+        $receipt = $ledger->first();
+        abort_unless($receipt?->fingerprint === $fingerprint, 409);
+
+        return $this->applyTestWebhook($connection, $ledger, $receipt);
+    }
+
+    public function replayTestWebhook(string $eventId, StripeTestWebhookVerifier $verifier): string
+    {
+        [$account] = $verifier->endpoint();
+        abort_unless(StripeTestWebhookVerifier::identifier($eventId, 'evt'), 422);
+        $connection = DB::connection();
+        $ledger = $connection->table('stripe_test_webhook_events')
+            ->where(['provider_account_id' => $account, 'provider_event_id' => $eventId]);
+        $receipt = $ledger->first();
+        abort_if($receipt === null, 404);
+
+        return $this->applyTestWebhook($connection, $ledger, $receipt);
+    }
+
+    private function applyTestWebhook(Connection $connection, Builder $ledger, object $receipt): string
+    {
+        if ($receipt->outcome !== 'pending') {
+            return $receipt->outcome;
+        }
+
+        $fact = json_decode($receipt->facts, true, flags: JSON_THROW_ON_ERROR);
+        $this->webhookFacts->assertApprovedTerms($fact['terms']);
+        $mapping = ['stripe_account' => $fact['account'], 'customer_id' => $fact['customer']];
+        $ownerId = $connection->table('test_checkouts')->where($mapping)->value('user_id');
+        if ($ownerId === null) {
+            return 'pending';
+        }
+
+        return $connection->transaction(function () use ($connection, $ledger, $fact, $mapping, $ownerId): string {
+            $owner = User::on($connection->getName())->whereKey($ownerId)->lockForUpdate()->first();
+            $checkout = $connection->table('test_checkouts')->where('user_id', $ownerId)
+                ->where($mapping)->lockForUpdate()->first();
+            if ($owner === null || $checkout === null) {
+                return 'pending';
+            }
+            $receipt = $ledger->lockForUpdate()->first();
+            if ($receipt->outcome !== 'pending') {
+                return $receipt->outcome;
+            }
+
+            $customerIdentity = ['provider_account_id' => $fact['account'], 'provider_customer_id' => $fact['customer']];
+            $customer = $connection->table('billing_customers')->where('user_id', $ownerId)->lockForUpdate()->first();
+            abort_if($connection->table('billing_customers')->where($customerIdentity)
+                ->where('user_id', '!=', $ownerId)->exists(), 409);
+            $subscription = $connection->table('billing_subscriptions')
+                ->where('provider_subscription_id', $fact['subscription'])->first();
+            abort_if($customer !== null && (! $customer->test_webhook_owned
+                || $customer->provider_account_id !== $fact['account']
+                || $customer->provider_customer_id !== $fact['customer']), 409);
+            abort_if($subscription !== null && ($subscription->billing_customer_id !== $customer?->id
+                || $subscription->provider_price_id !== $fact['price']), 409);
+
+            if ($subscription === null) {
+                if (($fact['paid'] ?? false) !== true || $checkout->session_id === null) {
+                    return 'pending';
+                }
+                abort_unless(preg_match('/^cs_test_[A-Za-z0-9]{1,200}$/D', $checkout->session_id)
+                    && $checkout->price_id === $fact['price'], 409);
+                if ($customer === null) {
+                    $customerId = (string) Str::uuid();
+                    $inserted = $connection->table('billing_customers')->insertOrIgnore($customerIdentity + [
+                        'id' => $customerId, 'user_id' => $ownerId, 'test_webhook_owned' => true,
+                    ]);
+                    abort_unless($inserted === 1, 409);
+                } else {
+                    $customerId = $customer->id;
+                }
+                $subscriptionId = (string) Str::uuid();
+                $inserted = $connection->table('billing_subscriptions')->insertOrIgnore([
+                    'id' => $subscriptionId, 'billing_customer_id' => $customerId,
+                    'provider_subscription_id' => $fact['subscription'], 'provider_price_id' => $fact['price'],
+                ]);
+                abort_unless($inserted === 1, 409);
+                $subscription = (object) ['id' => $subscriptionId, 'billing_customer_id' => $customerId];
+            }
+
+            $at = CarbonImmutable::now('UTC');
+            $outcome = 'applied';
+            if (isset($fact['invoice'])) {
+                $this->recordPeriod($connection, $subscription->id, $fact);
+            } elseif (! $this->recordLifecycle($connection, $subscription, $fact)) {
+                $outcome = 'stale';
+            }
+            $this->projectCoverage($connection, $owner, $subscription->billing_customer_id, $at);
+            $ledger->update(['outcome' => $outcome, 'processed_at' => $at->toIso8601String()]);
+
+            return $outcome;
         }, 3);
     }
 
