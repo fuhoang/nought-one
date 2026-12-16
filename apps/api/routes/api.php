@@ -15,10 +15,12 @@ use App\Http\Controllers\Api\V1\PublicCardAssetController;
 use App\Http\Controllers\Api\V1\PublicCardController;
 use App\Http\Controllers\Api\V1\PublicCardEventController;
 use App\Http\Controllers\Api\V1\RetentionSelectionController;
+use App\Http\Controllers\Api\V1\StripeTestWebhookController;
 use App\Http\Controllers\Api\V1\WalletQrController;
 use App\Http\Middleware\EnsureCurrentSession;
 use App\Http\Middleware\ThrottleCardEvents;
 use App\Http\Middleware\ValidateAnalyticsRequest;
+use App\Services\Billing\StripeTestWebhookVerifier;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 use Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful;
@@ -65,6 +67,13 @@ Route::prefix('v1')->name('api.v1.')->group(function () {
         Route::post('/billing/portal', BillingPortalController::class)
             ->middleware(['auth:sanctum', EnsureCurrentSession::class, 'throttle:10,1'])
             ->name('billing.portal');
+    }
+
+    if (StripeTestWebhookVerifier::enabled()) {
+        Route::post('/billing/stripe/webhook', StripeTestWebhookController::class)
+            ->withoutMiddleware(EnsureFrontendRequestsAreStateful::class)
+            ->middleware('throttle:120,1')
+            ->name('billing.stripe.webhook');
     }
 
     if (app()->environment('testing')) {

@@ -266,11 +266,14 @@ class StripeBillingTest extends TestCase
     public function test_additive_schema_upgrade_keeps_previous_access_and_does_not_backfill(): void
     {
         $migration = require database_path('migrations/2026_12_12_000002_create_billing_persistence_tables.php');
+        $webhooks = require database_path('migrations/2026_12_16_000001_create_stripe_test_webhook_events.php');
+        $webhooks->down();
         $migration->down();
         $this->owner->accountEntitlement()->forceCreate([
             'coverage_starts_at' => $this->now->subDay(), 'paid_through_at' => $this->now->addDay(),
         ]);
         $migration->up();
+        $webhooks->up();
         $this->assertDatabaseCount('billing_customers', 0);
         $this->assertDatabaseCount('billing_subscriptions', 0);
         $this->assertDatabaseCount('billing_events', 0);

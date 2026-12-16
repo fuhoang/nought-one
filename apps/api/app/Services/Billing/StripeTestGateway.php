@@ -7,6 +7,8 @@ use Illuminate\Support\Facades\Http;
 
 final class StripeTestGateway
 {
+    public const API_VERSION = '2025-02-24.acacia';
+
     public function request(string $path, array $parameters = [], ?string $key = null): array
     {
         return $this->send($path, $parameters, $key, false);
@@ -29,7 +31,7 @@ final class StripeTestGateway
 
         $client = Http::baseUrl('https://api.stripe.com/v1')
             ->acceptJson()->asForm()->withToken($secret)
-            ->withHeaders(['Stripe-Version' => '2025-02-24.acacia'])
+            ->withHeaders(['Stripe-Version' => self::API_VERSION])
             ->withoutRedirecting()->connectTimeout(3)->timeout(8);
 
         try {

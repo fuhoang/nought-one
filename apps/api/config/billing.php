@@ -6,6 +6,8 @@ return [
     'fixture_secret' => env('BILLING_FIXTURE_SECRET'),
     'fixture_account' => env('BILLING_FIXTURE_ACCOUNT'),
 
+    'test_webhooks_enabled' => env('BILLING_STRIPE_TEST_WEBHOOKS_ENABLED', false),
+
     'checkout_enabled' => env('BILLING_STRIPE_TEST_CHECKOUT_ENABLED', false),
     'portal_enabled' => env('BILLING_STRIPE_TEST_PORTAL_ENABLED', false),
     'portal_configuration' => env('BILLING_STRIPE_TEST_PORTAL_CONFIGURATION_ID'),
