@@ -1,0 +1,189 @@
+'use client';
+
+import Link from 'next/link';
+import { useEffect, useRef, useState } from 'react';
+import { useSession } from '@/lib/auth';
+import { ApiError } from '@/lib/browser-api';
+import { getBillingOverview, openTestPortal, type BillingOverview, type PlanOption } from '@/lib/billing';
+import { DashboardNavigation } from './dashboard-navigation';
+
+const statusLabels = {
+  active: 'Active',
+  past_due: 'Past due',
+  canceled: 'Cancelled',
+  unpaid: 'Unpaid',
+  incomplete: 'Incomplete',
+  incomplete_expired: 'Incomplete (expired)',
+  trialing: 'Trialing',
+  paused: 'Paused',
+};
+
+const planNames = { free: 'Free', pro: 'Pro' };
+const planDescriptions = {
+  free: 'Digital cards with standard templates and analytics.',
+  pro: 'More cards, premium templates and a longer analytics history.',
+};
+
+const dateFormat = new Intl.DateTimeFormat('en-GB', {
+  day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC', timeZoneName: 'short',
+});
+
+function BillingDate({ value }: { value: string }) {
+  return <time dateTime={value}>{dateFormat.format(new Date(value))}</time>;
+}
+
+function Allowances({ features }: { features: PlanOption['features'] }) {
+  return <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-[#555]">
+    <li>{features.cards_total} total cards, including archived</li>
+    <li>{features.cards_non_archived} active cards</li>
+    <li>{features.templates.length} card templates</li>
+    <li>Analytics: {features.analytics_days.join(', ')} days</li>
+  </ul>;
+}
+
+function SubscriptionDetails({ subscription, reconciliation }: Pick<BillingOverview, 'subscription' | 'reconciliation'>) {
+  return <section className="dashboard-card space-y-3">
+    <h2>Subscription</h2>
+    {reconciliation === 'unavailable' ? <p>We couldn’t confirm a single subscription for your account.</p>
+      : !subscription ? <p>No verified Stripe subscription.</p>
+      : <>
+        <p>{subscription.status ? <>Status: <strong>{statusLabels[subscription.status]}</strong></> : 'Subscription status not yet verified.'}</p>
+        {subscription.cancel_at_period_end && <p>Cancellation scheduled for the end of the subscription period.</p>}
+        {subscription.renewal_payment_failed && <p>The latest renewal payment failed.</p>}
+        {subscription.paid_period_starts_at && subscription.paid_through_at ? <>
+          <dl className="space-y-2 text-sm">
+            <div><dt className="font-semibold">Paid period start</dt><dd><BillingDate value={subscription.paid_period_starts_at} /></dd></div>
+            <div><dt className="font-semibold">Paid through</dt><dd><BillingDate value={subscription.paid_through_at} /></dd></div>
+            {subscription.interval && <div><dt className="font-semibold">Billing interval</dt><dd>{subscription.interval === 'month' ? 'Monthly' : 'Yearly'}</dd></div>}
+            {subscription.grace_until_at && <div><dt className="font-semibold">Access grace period ends</dt><dd><BillingDate value={subscription.grace_until_at} /></dd></div>}
+          </dl>
+          <p className="text-sm text-[#555]">Paid through marks the end of the verified paid period, not a scheduled payment.</p>
+        </> : <p>No verified Stripe payment.</p>}
+      </>}
+    {reconciliation === 'pending' && <p>Payment confirmation is pending.</p>}
+    {(subscription || reconciliation === 'pending') && <p className="text-sm text-[#555]">This information is from Stripe test billing. It does not show a live charge.</p>}
+  </section>;
+}
+
+function PlanComparison({ catalogue }: Pick<BillingOverview, 'catalogue'>) {
+  return <section className="space-y-3">
+    <h2 className="text-2xl font-medium tracking-tight">Compare plans</h2>
+    {!catalogue.billing_available && <p>Pro subscriptions aren’t available to purchase yet.</p>}
+    <ul className="dashboard-grid">
+      {catalogue.plans.map(option => {
+        const interval = option.interval === 'month' ? 'monthly' : 'yearly';
+        return <li key={option.interval ?? option.plan_id} className="dashboard-card">
+          <h3 className="text-xl font-medium">{option.interval ? `Pro ${interval}` : 'Free'}</h3>
+          <p className="mt-2 text-sm text-[#555]">{option.price && catalogue.billing_available
+            ? `${new Intl.NumberFormat('en', { style: 'currency', currency: option.price.currency }).format(option.price.amount_minor / 100)} / ${option.interval}`
+            : option.interval ? 'Pricing unavailable' : 'No subscription required'}</p>
+          <Allowances features={option.features} />
+        </li>;
+      })}
+    </ul>
+  </section>;
+}
+
+function ManageSubscription({ origin, available, onExpired }: { origin: string; available: boolean; onExpired: () => void }) {
+  const [state, setState] = useState<'idle' | 'opening' | 'error'>('idle');
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+
+  async function manage() {
+    if (request.current || !available) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setState('opening');
+    try {
+      const url = await openTestPortal(origin, controller.signal);
+      if (!controller.signal.aborted) window.location.assign(url);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error instanceof ApiError && error.status === 401) onExpired();
+      else setState('error');
+    } finally {
+      request.current = null;
+    }
+  }
+
+  return <section className="dashboard-card space-y-3">
+    <h2>Manage subscription</h2>
+    {available ? <>
+      <p>Open the Stripe test portal for this account.</p>
+      <button type="button" className="button button-secondary" disabled={state === 'opening'} onClick={manage}>
+        {state === 'opening' ? 'Opening test portal…' : 'Manage subscription'}
+      </button>
+      {state === 'error' && <p role="alert">We couldn’t open the test portal. Please try again.</p>}
+    </> : <p>Online subscription management isn’t available for this account.</p>}
+  </section>;
+}
+
+type BillingState =
+  | { status: 'loading' | 'error' | 'expired' }
+  | { status: 'ready'; data: BillingOverview };
+
+function AccountBilling({ origin }: { origin: string }) {
+  const [state, setState] = useState<BillingState>({ status: 'loading' });
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const request = new AbortController();
+    getBillingOverview(origin, request.signal).then(data => {
+      if (!request.signal.aborted) setState({ status: 'ready', data });
+    }).catch(error => {
+      if (request.signal.aborted) return;
+      setState({ status: error instanceof ApiError && error.status === 401 ? 'expired' : 'error' });
+    });
+    return () => request.abort();
+  }, [origin, attempt]);
+
+  useEffect(() => {
+    if (state.status === 'expired') window.location.replace('/login');
+  }, [state.status]);
+
+  const data = state.status === 'ready' ? state.data : null;
+  const option = data?.catalogue.plans.find(option => option.plan_id === data.effective_plan);
+  return <div className="account-shell dashboard-shell">
+    <a className="skip-link" href="#billing-main">Skip to billing</a>
+    <header className="dashboard-header"><Link className="account-brand" href="/">nought.one</Link></header>
+    <main id="billing-main" tabIndex={-1} className="dashboard-main">
+      <DashboardNavigation current="billing" />
+      <div className="dashboard-heading"><h1>Billing</h1></div>
+      {state.status === 'loading' && <p role="status">Loading billing…</p>}
+      {state.status === 'expired' && <p role="status">Your session has ended. <Link className="underline" href="/login">Sign in</Link></p>}
+      {state.status === 'error' && <div className="space-y-3">
+        <p role="alert">We couldn’t load your billing information.</p>
+        <button type="button" className="button button-secondary" onClick={() => {
+          setState({ status: 'loading' });
+          setAttempt(value => value + 1);
+        }}>Try again</button>
+      </div>}
+      {data && option && <div className="space-y-6">
+        <div className="grid gap-5 md:grid-cols-2">
+          <section className="dashboard-card space-y-3">
+            <h2>Current plan: {planNames[data.effective_plan]}</h2>
+            <p>{planDescriptions[data.effective_plan]}</p>
+            <Allowances features={option.features} />
+            {!data.enforcement_enabled && <p className="text-sm text-[#555]">These are catalogue allowances. Plan limits aren’t currently enforced.</p>}
+          </section>
+          <SubscriptionDetails subscription={data.subscription} reconciliation={data.reconciliation} />
+        </div>
+        <PlanComparison catalogue={data.catalogue} />
+        <ManageSubscription origin={origin} available={data.management.portal_available} onExpired={() => setState({ status: 'expired' })} />
+      </div>}
+    </main>
+  </div>;
+}
+
+export function BillingDashboard({ origin }: { origin: string }) {
+  const session = useSession(origin);
+  useEffect(() => { if (session.status === 'guest') window.location.replace('/login'); }, [session.status]);
+
+  if (session.status === 'authenticated') return <AccountBilling key={session.user.id} origin={origin} />;
+  return <main className="card-state">
+    <span className="state-brand">nought.one</span>
+    {session.status === 'error' ? <>
+      <p role="alert">{session.message}</p>
+      <button type="button" className="button button-secondary" onClick={session.retry}>Try again</button>
+    </> : <p role="status">Checking your session…</p>}
+  </main>;
+}

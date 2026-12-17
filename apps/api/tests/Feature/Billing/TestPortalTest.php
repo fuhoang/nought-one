@@ -36,6 +36,7 @@ class TestPortalTest extends TestCase
         config(['billing.portal_enabled' => true, 'billing.portal_configuration' => 'bpc_Approved',
             'billing.stripe.mode' => 'test', 'billing.stripe.test.account_id' => 'acct_Test', 'billing.stripe.test.secret_key' => 'sk_test_Fictional']);
         Route::prefix('api')->middleware('api')->group(base_path('routes/api.php'));
+        Route::getRoutes()->refreshNameLookups();
     }
 
     private function mapped(): User
@@ -62,6 +63,16 @@ class TestPortalTest extends TestCase
         $this->enable();
         $this->postJson('/api/v1/billing/checkout')->assertNotFound();
         $this->getJson('/api/v1/billing/plans')->assertJsonPath('billing_available', false);
+        Http::assertNothingSent();
+    }
+
+    public function test_overview_checks_local_portal_prerequisites_without_creating_a_session(): void
+    {
+        $this->mapped();
+        $this->getJson('/api/v1/me/billing')->assertOk()->assertJsonPath('data.management.portal_available', true)
+            ->assertJsonPath('data.catalogue.billing_available', false);
+        config(['billing.portal_enabled' => false]);
+        $this->getJson('/api/v1/me/billing')->assertOk()->assertJsonPath('data.management.portal_available', false);
         Http::assertNothingSent();
     }
 
@@ -114,6 +125,7 @@ class TestPortalTest extends TestCase
             config([$case => $value]);
         }
         $this->postJson(self::ENDPOINT)->assertStatus($status);
+        $this->getJson('/api/v1/me/billing')->assertOk()->assertJsonPath('data.management.portal_available', false);
         Http::assertNothingSent();
     }
 

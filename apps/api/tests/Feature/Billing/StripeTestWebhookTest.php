@@ -153,12 +153,20 @@ class StripeTestWebhookTest extends TestCase
         $this->deliver($duplicate)->assertNoContent();
         $this->assertDatabaseCount('billing_periods', 1);
         $this->assertSame($end, $owner->accountEntitlement()->firstOrFail()->paid_through_at->timestamp);
+        $this->actingAs($owner, 'web')->getJson('/api/v1/me/billing')->assertOk()
+            ->assertJsonPath('data.effective_plan', 'pro')
+            ->assertJsonPath('data.subscription.status', null)
+            ->assertJsonPath('data.subscription.interval', $interval)
+            ->assertJsonPath('data.subscription.paid_through_at', CarbonImmutable::createFromTimestampUTC($end)->toISOString());
 
         $this->travelTo(CarbonImmutable::createFromTimestampUTC($end));
         $renewal = $this->invoice('renewal', $end, $interval);
         $this->deliver($renewal)->assertNoContent();
         $this->assertDatabaseCount('billing_periods', 2);
         $this->assertSame($end + $days * 86400, $owner->accountEntitlement()->firstOrFail()->paid_through_at->timestamp);
+        $this->getJson('/api/v1/me/billing')->assertOk()
+            ->assertJsonPath('data.subscription.paid_through_at', CarbonImmutable::createFromTimestampUTC($end + $days * 86400)->toISOString())
+            ->assertJsonMissingPath('data.subscription.renews_at');
         $this->assertDatabaseCount('billing_events', 0);
         Http::assertNothingSent();
         Notification::assertNothingSent();
@@ -333,6 +341,11 @@ class StripeTestWebhookTest extends TestCase
         $scheduled = $this->lifecycle('scheduled', 'active', now()->timestamp - 10, true);
         $this->deliver($scheduled)->assertNoContent();
         $this->assertDatabaseHas('billing_subscriptions', ['status' => 'active', 'cancel_at_period_end' => true]);
+        $this->actingAs($owner, 'web')->getJson('/api/v1/me/billing')->assertOk()
+            ->assertJsonPath('data.subscription.status', 'active')
+            ->assertJsonPath('data.subscription.cancel_at_period_end', true)
+            ->assertJsonPath('data.subscription.renewal_payment_failed', true)
+            ->assertJsonPath('data.subscription.grace_until_at', null);
         $this->deliver($this->lifecycle('deleted', 'canceled', now()->timestamp))->assertNoContent();
         $this->deliver($unpaid)->assertNoContent();
         $this->assertDatabaseHas('stripe_test_webhook_events', ['provider_event_id' => 'evt_unpaid', 'outcome' => 'stale']);
@@ -340,6 +353,19 @@ class StripeTestWebhookTest extends TestCase
         $coverage = $owner->accountEntitlement()->firstOrFail();
         $this->assertSame($end, $coverage->paid_through_at->timestamp);
         $this->assertSame($end + 7 * 86400, $coverage->grace_until_at->timestamp);
+        $this->getJson('/api/v1/me/billing')->assertOk()
+            ->assertJsonPath('data.subscription.status', 'canceled')
+            ->assertJsonPath('data.subscription.cancel_at_period_end', false)
+            ->assertJsonPath('data.subscription.paid_through_at', CarbonImmutable::createFromTimestampUTC($end)->toISOString());
+        $this->travelTo(CarbonImmutable::createFromTimestampUTC($end));
+        $this->getJson('/api/v1/me/billing')->assertOk()
+            ->assertJsonPath('data.effective_plan', 'pro')
+            ->assertJsonPath('data.subscription.grace_until_at', CarbonImmutable::createFromTimestampUTC($end + 7 * 86400)->toISOString());
+        $this->travel(7)->days();
+        $this->getJson('/api/v1/me/billing')->assertOk()
+            ->assertJsonPath('data.effective_plan', 'free')
+            ->assertJsonPath('data.subscription.grace_until_at', null)
+            ->assertJsonPath('data.subscription.paid_through_at', CarbonImmutable::createFromTimestampUTC($end)->toISOString());
     }
 
     public function test_conflicting_invoice_rolls_back_provisioning(): void
