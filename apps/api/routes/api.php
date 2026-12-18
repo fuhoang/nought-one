@@ -4,6 +4,7 @@ use App\Http\Controllers\Api\V1\AccountEntitlementController;
 use App\Http\Controllers\Api\V1\AppleWalletController;
 use App\Http\Controllers\Api\V1\BillingCheckoutController;
 use App\Http\Controllers\Api\V1\BillingFixtureWebhookController;
+use App\Http\Controllers\Api\V1\BillingOverviewController;
 use App\Http\Controllers\Api\V1\BillingPlansController;
 use App\Http\Controllers\Api\V1\BillingPortalController;
 use App\Http\Controllers\Api\V1\CardAnalyticsController;
@@ -38,6 +39,8 @@ Route::get('/v1/health', function () {
 
 Route::prefix('v1')->group(function () {
     Route::get('/me/entitlements', AccountEntitlementController::class)
+        ->middleware(['auth:sanctum', EnsureCurrentSession::class]);
+    Route::get('/me/billing', BillingOverviewController::class)
         ->middleware(['auth:sanctum', EnsureCurrentSession::class]);
 
     Route::middleware(['auth:sanctum', EnsureCurrentSession::class])->get('/me', function (Request $request) {

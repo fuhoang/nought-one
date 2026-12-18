@@ -4,6 +4,7 @@ namespace App\Services\Billing;
 
 use App\Models\User;
 use Illuminate\Support\Str;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
 final class TestPortal
 {
@@ -11,17 +12,24 @@ final class TestPortal
 
     public function __construct(private StripeTestGateway $stripe) {}
 
+    public function isAvailable(User $actor): bool
+    {
+        try {
+            [$account, , $secret] = $this->configuration();
+            if (! is_string($secret) || ! preg_match('/^sk_test_[a-zA-Z0-9]+$/D', $secret)) {
+                return false;
+            }
+            $this->customerId($actor, $account);
+
+            return true;
+        } catch (HttpException) {
+            return false;
+        }
+    }
+
     public function create(User $actor): string
     {
-        abort_unless(app()->environment('local', 'testing') && config('billing.portal_enabled') === true, 404);
-        $account = config('billing.stripe.test.account_id');
-        $configuration = config('billing.portal_configuration');
-        $secret = config('billing.stripe.test.secret_key');
-        abort_unless(config('billing.stripe.mode') === 'test'
-            && is_string($account) && preg_match('/^acct_[A-Za-z0-9]{1,95}$/D', $account)
-            && is_string($configuration) && preg_match('/^bpc_[A-Za-z0-9]{1,200}$/D', $configuration)
-            && $secret !== config('billing.stripe.live.secret_key'), 503);
-
+        [$account, $configuration, $secret] = $this->configuration();
         $id = $this->customerId($actor, $account);
         $recheck = function () use ($actor, $account, $configuration, $secret, $id): void {
             abort_unless(config('billing.stripe.test.secret_key') === $secret
@@ -56,6 +64,21 @@ final class TestPortal
         $recheck();
 
         return $url;
+    }
+
+    /** @return array{string, string, mixed} */
+    private function configuration(): array
+    {
+        abort_unless(app()->environment('local', 'testing') && config('billing.portal_enabled') === true, 404);
+        $account = config('billing.stripe.test.account_id');
+        $configuration = config('billing.portal_configuration');
+        $secret = config('billing.stripe.test.secret_key');
+        abort_unless(config('billing.stripe.mode') === 'test'
+            && is_string($account) && preg_match('/^acct_[A-Za-z0-9]{1,95}$/D', $account)
+            && is_string($configuration) && preg_match('/^bpc_[A-Za-z0-9]{1,200}$/D', $configuration)
+            && $secret !== config('billing.stripe.live.secret_key'), 503);
+
+        return [$account, $configuration, $secret];
     }
 
     private function customerId(User $actor, string $account): string

@@ -14,6 +14,7 @@ import { RetentionEntry } from '@/components/retention/retention-entry';
 import { TransitionSummary } from '@/components/retention/transition-summary';
 import { atTransitionExpiry } from '@/lib/transition-expiry';
 import { TransitionNotice } from './transition-notice';
+import { DashboardNavigation } from './dashboard-navigation';
 
 const boundaryRetryDelay = 30_000;
 
@@ -277,6 +278,7 @@ function CardDashboard({ origin, user, recheck, walletBadge }: { origin: string;
     <a className="skip-link" href="#dashboard-main">Skip to your cards</a>
     <header className="dashboard-header"><Link className="account-brand" href="/">nought.one</Link><div className="account-menu"><span>{user.name}</span><button className="button button-secondary" disabled={signingOut || pending} onClick={logout}>{signingOut ? 'Signing out…' : 'Sign out'}</button></div></header>
     <main id="dashboard-main" className="dashboard-main">
+      <DashboardNavigation current="cards" />
       <div className="dashboard-heading">
         <div><p className="eyebrow">YOUR NOUGHT.ONE</p><h1 ref={listHeading} tabIndex={-1}>Your cards.</h1><p>Your introductions, all in one place.</p>
           {account?.enforcement_enabled && <TransitionSummary account={account} showStatus={!noticeAccount} />}
