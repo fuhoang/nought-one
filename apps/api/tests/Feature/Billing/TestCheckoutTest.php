@@ -13,6 +13,7 @@ use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use RuntimeException;
 use Tests\TestCase;
 
@@ -100,6 +101,9 @@ class TestCheckoutTest extends TestCase
             ['billing.stripe.test.secret_key', 'sk_live_Fictional', 503],
             ['billing.stripe.test.approved_pro_prices', [], 503],
             ['billing.stripe.live.webhook_secret', 'whsec_Fictional', 503],
+            ['billing.stripe.test.currency', null, 503],
+            ['billing.stripe.test.currency', ' gbp', 503],
+            ['billing.stripe.test.currency', 'JPY', 503],
         ];
     }
 
@@ -161,6 +165,72 @@ class TestCheckoutTest extends TestCase
     public static function intervals(): array
     {
         return [['month'], ['year']];
+    }
+
+    #[TestWith(['GBP'])]
+    #[TestWith(['gbp'])]
+    public function test_checkout_and_signed_payment_use_one_currency_configuration(string $currency): void
+    {
+        $this->freezeTime();
+        $secret = 'whsec_FictionalOfflineWebhook';
+        config([
+            'billing.test_webhooks_enabled' => true,
+            'billing.stripe.test.webhook_secret' => $secret,
+            'billing.stripe.test.currency' => $currency,
+        ]);
+        Route::prefix('api')->middleware('api')->group(base_path('routes/api.php'));
+        $this->fakeStripe('month');
+
+        $owner = User::factory()->create();
+        $this->actingAs($owner, 'web')->postJson(self::ENDPOINT, self::SELECTION)->assertOk();
+        $reservation = DB::table('test_checkouts')->where('user_id', $owner->id)->first();
+        $timestamp = now()->timestamp;
+        $deliver = function (string $id, string $type, array $object) use ($reservation, $timestamp, $secret) {
+            $body = json_encode([
+                'id' => $id, 'object' => 'event', 'type' => $type, 'api_version' => '2025-02-24.acacia',
+                'livemode' => false, 'created' => $timestamp,
+                'data' => ['object' => $object + ['livemode' => false, 'customer' => $reservation->customer_id, 'subscription' => 'sub_Fictional']],
+            ], JSON_THROW_ON_ERROR);
+            $signature = hash_hmac('sha256', $timestamp.'.'.$body, $secret);
+
+            return $this->call('POST', '/api/v1/billing/stripe/webhook', [], [], [], [
+                'CONTENT_TYPE' => 'application/json', 'HTTP_STRIPE_SIGNATURE' => 't='.$timestamp.',v1='.$signature,
+            ], $body);
+        };
+        $deliver('evt_Completion', 'checkout.session.completed', [
+            'object' => 'checkout.session', 'id' => $reservation->session_id, 'mode' => 'subscription',
+            'status' => 'complete', 'client_reference_id' => $reservation->attempt_id,
+        ])->assertNoContent();
+        $this->assertDatabaseHas('stripe_test_checkout_associations', [
+            'provider_session_id' => $reservation->session_id, 'provider_subscription_id' => 'sub_Fictional',
+        ]);
+        $this->getJson('/api/v1/me/billing')->assertJsonPath('data.effective_plan', 'free');
+
+        $end = now()->addDays(30);
+        $invoice = [
+            'object' => 'invoice', 'id' => 'in_Fictional', 'billing_reason' => 'subscription_create',
+            'collection_method' => 'charge_automatically', 'paid' => true, 'status' => 'paid',
+            'paid_out_of_band' => false, 'payment_intent' => 'pi_Fictional', 'charge' => 'ch_Fictional',
+            'currency' => 'gbp', 'amount_due' => 100, 'amount_paid' => 100, 'amount_remaining' => 0,
+            'lines' => ['object' => 'list', 'has_more' => false, 'data' => [[
+                'object' => 'line_item', 'type' => 'subscription', 'subscription' => 'sub_Fictional',
+                'proration' => false, 'quantity' => 1, 'amount' => 100, 'currency' => 'gbp',
+                'price' => $this->monthPrice() + ['object' => 'price'],
+                'period' => ['start' => $timestamp, 'end' => $end->timestamp],
+            ]]],
+        ];
+        $mismatched = array_replace_recursive($invoice, [
+            'currency' => 'eur', 'lines' => ['data' => [['currency' => 'eur', 'price' => ['currency' => 'eur']]]],
+        ]);
+        $deliver('evt_WrongCurrency', 'invoice.paid', $mismatched)->assertUnprocessable();
+        $this->assertDatabaseCount('billing_periods', 0);
+
+        $deliver('evt_Paid', 'invoice.paid', $invoice)->assertNoContent();
+        $this->assertDatabaseHas('billing_periods', ['provider_invoice_id' => 'in_Fictional', 'verified_paid' => true]);
+        $this->assertSame($end->timestamp, $owner->accountEntitlement()->firstOrFail()->paid_through_at->timestamp);
+        $this->getJson('/api/v1/me/billing')->assertJsonPath('data.effective_plan', 'pro');
+        $this->assertSame($currency, config('billing.stripe.test.currency'));
+        Http::assertSentCount(4);
     }
 
     public function test_timeout_replays_customer_with_the_same_key(): void
