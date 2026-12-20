@@ -45,7 +45,35 @@ class TestPortalTest extends TestCase
         $user = User::factory()->create();
         $this->actingAs($user, 'web');
         DB::table('test_checkouts')->insert(['user_id' => $user->id, 'stripe_account' => 'acct_Test', 'customer_id' => 'cus_Own',
-            'attempt_id' => Str::uuid(), 'price_id' => 'price_Test', 'expires_at' => time() + 7200]);
+            'attempt_id' => Str::uuid(), 'price_id' => 'price_Test', 'session_id' => 'cs_test_Own', 'expires_at' => time() + 7200]);
+
+        return $user;
+    }
+
+    private function provisioned(): User
+    {
+        $user = $this->mapped();
+        $reservation = DB::table('test_checkouts')->where('user_id', $user->id)->first();
+        $customerId = Str::uuid();
+        $subscriptionId = Str::uuid();
+        DB::table('billing_customers')->insert([
+            'id' => $customerId, 'user_id' => $user->id, 'test_webhook_owned' => true,
+            'provider_account_id' => $reservation->stripe_account, 'provider_customer_id' => $reservation->customer_id,
+        ]);
+        DB::table('stripe_test_checkout_associations')->insert([
+            'user_id' => $user->id, 'checkout_attempt_id' => $reservation->attempt_id,
+            'provider_session_id' => $reservation->session_id, 'provider_subscription_id' => 'sub_Own',
+            'provider_account_id' => $reservation->stripe_account, 'provider_customer_id' => $reservation->customer_id,
+            'provider_price_id' => $reservation->price_id,
+        ]);
+        DB::table('billing_subscriptions')->insert([
+            'id' => $subscriptionId, 'billing_customer_id' => $customerId,
+            'provider_subscription_id' => 'sub_Own', 'provider_price_id' => $reservation->price_id,
+        ]);
+        DB::table('billing_periods')->insert([
+            'billing_subscription_id' => $subscriptionId, 'provider_invoice_id' => 'in_Own',
+            'starts_at' => now()->subDay(), 'ends_at' => now()->addMonth(), 'verified_paid' => true, 'failed_renewal' => false,
+        ]);
 
         return $user;
     }
@@ -68,7 +96,7 @@ class TestPortalTest extends TestCase
 
     public function test_overview_checks_local_portal_prerequisites_without_creating_a_session(): void
     {
-        $this->mapped();
+        $this->provisioned();
         $this->getJson('/api/v1/me/billing')->assertOk()->assertJsonPath('data.management.portal_available', true)
             ->assertJsonPath('data.catalogue.billing_available', false);
         config(['billing.portal_enabled' => false]);
@@ -96,6 +124,16 @@ class TestPortalTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_provisioned_customer_still_requires_csrf(): void
+    {
+        Http::fake();
+        $this->provisioned();
+        // Exercise the real CSRF middleware rather than Laravel's testing shortcut.
+        $this->app['env'] = 'local';
+        $this->withSession(['_token' => 'fictional'])->postJson(self::ENDPOINT)->assertStatus(419);
+        Http::assertNothingSent();
+    }
+
     public static function blocked(): array
     {
         return [['production'], ['staging'], ['billing.portal_enabled', false, 404], ['billing.portal_configuration', null, 503],
@@ -108,7 +146,7 @@ class TestPortalTest extends TestCase
     public function test_local_guards_prevent_network_access(string $case, mixed $value = null, int $status = 409): void
     {
         Http::fake();
-        $user = $this->mapped();
+        $user = $case === 'legacy' ? $this->mapped() : $this->provisioned();
         if (in_array($case, ['production', 'staging'], true)) {
             $this->app['env'] = $case;
             $this->withSession(['_token' => 'fictional'])->withHeader('X-CSRF-TOKEN', 'fictional');
@@ -127,6 +165,62 @@ class TestPortalTest extends TestCase
         $this->postJson(self::ENDPOINT)->assertStatus($status);
         $this->getJson('/api/v1/me/billing')->assertOk()->assertJsonPath('data.management.portal_available', false);
         Http::assertNothingSent();
+    }
+
+    public static function invalidOwnership(): iterable
+    {
+        yield 'missing mapping' => ['billing_customers', null];
+        yield 'foreign mapping owner' => ['billing_customers', 'user_id'];
+        yield 'legacy provenance' => ['billing_customers', 'test_webhook_owned', false];
+        yield 'mapped account mismatch' => ['billing_customers', 'provider_account_id', 'acct_Other'];
+        yield 'mapped customer mismatch' => ['billing_customers', 'provider_customer_id', 'cus_Other'];
+        yield 'foreign reservation owner' => ['test_checkouts', 'user_id'];
+        yield 'missing reserved session' => ['test_checkouts', 'session_id', null];
+        yield 'missing association' => ['stripe_test_checkout_associations', null];
+        yield 'foreign association owner' => ['stripe_test_checkout_associations', 'user_id'];
+        yield 'association account mismatch' => ['stripe_test_checkout_associations', 'provider_account_id', 'acct_Other'];
+        yield 'association customer mismatch' => ['stripe_test_checkout_associations', 'provider_customer_id', 'cus_Other'];
+        yield 'association session mismatch' => ['stripe_test_checkout_associations', 'provider_session_id', 'cs_test_Other'];
+        yield 'association attempt mismatch' => ['stripe_test_checkout_associations', 'checkout_attempt_id'];
+        yield 'reservation price mismatch' => ['test_checkouts', 'price_id', 'price_Other'];
+        yield 'subscription price mismatch' => ['billing_subscriptions', 'provider_price_id', 'price_Other'];
+        yield 'subscription identity mismatch' => ['billing_subscriptions', 'provider_subscription_id', 'sub_Other'];
+        yield 'no verified invoice' => ['billing_periods', 'verified_paid', false];
+    }
+
+    #[DataProvider('invalidOwnership')]
+    public function test_portal_requires_exact_verified_ownership(string $table, ?string $column, mixed $value = null): void
+    {
+        Http::fake();
+        $owner = $this->provisioned();
+        $query = DB::table($table);
+        if ($column === null) {
+            $query->delete();
+        } else {
+            $query->update([$column => match ($column) {
+                'user_id' => User::factory()->create()->id,
+                'checkout_attempt_id' => Str::uuid(),
+                default => $value,
+            }]);
+        }
+
+        $this->postJson(self::ENDPOINT)->assertConflict()->assertJsonMissingPath('url')
+            ->assertDontSee($owner->id)->assertDontSee('cus_Own')->assertDontSee('cus_Other');
+        $this->getJson('/api/v1/me/billing')->assertOk()->assertJsonPath('data.management.portal_available', false);
+        Http::assertNothingSent();
+    }
+
+    public function test_portal_rechecks_ownership_after_provider_account_lookup(): void
+    {
+        $this->provisioned();
+        Http::fake(['https://api.stripe.com/v1/account' => function () {
+            DB::table('stripe_test_checkout_associations')->delete();
+
+            return Http::response(['object' => 'account', 'id' => 'acct_Test']);
+        }]);
+
+        $this->postJson(self::ENDPOINT)->assertConflict()->assertJsonMissingPath('url');
+        Http::assertSentCount(1);
     }
 
     private function provider(User $user, array $changes = []): void
@@ -148,9 +242,13 @@ class TestPortalTest extends TestCase
     public function test_each_request_creates_a_fresh_session_without_local_changes(): void
     {
         Notification::fake();
-        $this->provider($this->mapped());
+        $this->provider($this->provisioned());
         $coverage = DB::table('account_entitlements')->get();
         $slots = DB::table('test_checkouts')->get();
+        $billing = [];
+        foreach (['billing_customers', 'billing_subscriptions', 'billing_periods', 'stripe_test_checkout_associations'] as $table) {
+            $billing[$table] = DB::table($table)->get();
+        }
         for ($i = 0; $i < 2; $i++) {
             $response = $this->postJson(self::ENDPOINT)->assertOk()->assertExactJson(['url' => self::URL]);
             $this->assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
@@ -159,7 +257,10 @@ class TestPortalTest extends TestCase
         $this->assertEquals($slots, DB::table('test_checkouts')->get());
         $this->assertFalse(config('entitlements.enforcement_enabled'));
         $this->assertEquals($coverage, DB::table('account_entitlements')->get());
-        foreach (['billing_customers', 'billing_subscriptions', 'card_retention_selections', 'cards'] as $table) {
+        foreach ($billing as $table => $records) {
+            $this->assertEquals($records, DB::table($table)->get());
+        }
+        foreach (['card_retention_selections', 'cards'] as $table) {
             $this->assertDatabaseCount($table, 0);
         }
         Notification::assertNothingSent();
@@ -181,7 +282,7 @@ class TestPortalTest extends TestCase
     #[DataProvider('failures')]
     public function test_provider_failures_are_redacted(array $changes, ?int $count): void
     {
-        $this->provider($this->mapped(), $changes);
+        $this->provider($this->provisioned(), $changes);
         $this->postJson(self::ENDPOINT)->assertStatus(503)->assertDontSee('private detail')->assertDontSee('sk_test_Fictional')->assertDontSee('cus_Own');
         if ($count !== null) {
             Http::assertSentCount($count);

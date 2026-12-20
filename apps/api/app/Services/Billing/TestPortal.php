@@ -3,6 +3,7 @@
 namespace App\Services\Billing;
 
 use App\Models\User;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
@@ -91,8 +92,28 @@ final class TestPortal
         $row = $db->table('test_checkouts')->where('user_id', $actor->getKey())->first();
         abort_unless($row && $row->stripe_account === $account && is_string($row->customer_id)
             && preg_match('/^cus_[A-Za-z0-9]{1,200}$/D', $row->customer_id), 409);
-        abort_if($db->table('billing_customers')->where('user_id', $actor->getKey())
-            ->orWhere(['provider_account_id' => $account, 'provider_customer_id' => $row->customer_id])->exists(), 409);
+        // The first verified invoice provisions this mapping. A reservation alone is not enough.
+        abort_unless($db->table('billing_customers as customer')
+            ->join('billing_subscriptions as subscription', 'subscription.billing_customer_id', '=', 'customer.id')
+            ->join('stripe_test_checkout_associations as association', 'association.provider_subscription_id', '=', 'subscription.provider_subscription_id')
+            ->where([
+                'customer.user_id' => $actor->getKey(),
+                'customer.test_webhook_owned' => true,
+                'customer.provider_account_id' => $account,
+                'customer.provider_customer_id' => $row->customer_id,
+                'association.checkout_attempt_id' => $row->attempt_id,
+                'association.provider_session_id' => $row->session_id,
+                'association.provider_price_id' => $row->price_id,
+            ])
+            ->whereColumn([
+                ['association.user_id', '=', 'customer.user_id'],
+                ['association.provider_account_id', '=', 'customer.provider_account_id'],
+                ['association.provider_customer_id', '=', 'customer.provider_customer_id'],
+                ['association.provider_price_id', '=', 'subscription.provider_price_id'],
+            ])
+            ->whereExists(fn (Builder $periods) => $periods->from('billing_periods')
+                ->whereColumn('billing_periods.billing_subscription_id', 'subscription.id')->where('verified_paid', true))
+            ->exists(), 409);
 
         return $row->customer_id;
     }
