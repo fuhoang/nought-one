@@ -139,7 +139,7 @@ final class TestCheckout
             && ($price['livemode'] ?? null) === false
             && ($price['active'] ?? null) === true
             && ($price['type'] ?? null) === 'recurring'
-            && ($price['currency'] ?? null) === strtolower($configuration['currency'])
+            && ($price['currency'] ?? null) === $configuration['currency']
             && ($price['unit_amount'] ?? null) === $configuration['prices'][$approved['interval']]['amount_minor']
             && data_get($price, 'recurring.interval') === $approved['interval']
             && data_get($price, 'recurring.interval_count') === 1

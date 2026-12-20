@@ -140,9 +140,9 @@ final class StripeTestWebhookFacts
         $interval = $terms['interval'];
         abort_unless(in_array($interval, ['month', 'year'], true), 422);
         $approved = config('billing.stripe.test.approved_pro_prices.'.$interval);
-        $currency = config('billing.stripe.test.currency');
+        $currency = StripeCurrency::fromConfiguration(config('billing.stripe.test.currency'));
         $amount = $approved['amount_minor'] ?? null;
-        abort_unless(is_string($currency) && preg_match('/^[a-z]{3}$/D', $currency)
+        abort_unless($currency !== null
             && is_int($amount) && $amount > 0 && $terms['currency'] === $currency
             && $terms['amount'] === $amount && ($approved['price_id'] ?? null) === $terms['id'], 422);
     }
