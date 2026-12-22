@@ -17,10 +17,12 @@ final class BillingOverviewController extends Controller
     {
         $user = $request->user();
         $actor = $request->hasSession() ? Auth::guard('web')->user() : null;
-        $portalAvailable = $actor !== null && $actor->is($user) && Route::has('api.v1.billing.portal')
+        $browserSession = $actor !== null && $actor->is($user);
+        $portalAvailable = $browserSession && Route::has('api.v1.billing.portal')
             && $portal->isAvailable($actor);
+        $hasBrowserCheckout = $browserSession && Route::has('api.v1.billing.checkout');
 
-        return (new BillingOverviewResource($overview->forUser($user, $portalAvailable)))
+        return (new BillingOverviewResource($overview->forUser($user, $portalAvailable, $hasBrowserCheckout)))
             ->response()->header('Cache-Control', 'private, no-store');
     }
 }

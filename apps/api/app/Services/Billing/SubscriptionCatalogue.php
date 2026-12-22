@@ -15,13 +15,35 @@ final class SubscriptionCatalogue
     public function publicPlans(): array
     {
         $stripe = $this->validatedStripeConfiguration();
+
         // Sandbox pricing is never advertised as a commercial offer.
-        $prices = ($stripe['mode'] ?? null) === 'live' ? $stripe['prices'] : [];
+        return $this->plans(($stripe['mode'] ?? null) === 'live' ? $stripe : null, false);
+    }
+
+    /** @return array{billing_available: bool, plans: list<array<string, mixed>>} */
+    public function browserPlans(bool $checkoutEligible): array
+    {
+        if ($checkoutEligible && app()->environment('local', 'testing') && config('billing.checkout_enabled') === true) {
+            $stripe = $this->validatedStripeConfiguration();
+            if (($stripe['mode'] ?? null) === 'test') {
+                return $this->plans($stripe, true);
+            }
+        }
+
+        return $this->publicPlans();
+    }
+
+    /**
+     * @param  array{currency: string, prices: array<string, array{amount_minor: int}>}|null  $stripe
+     * @return array{billing_available: bool, plans: list<array<string, mixed>>}
+     */
+    private function plans(?array $stripe, bool $available): array
+    {
         $plans = [];
         foreach (PlanId::cases() as $plan) {
             $allowances = $this->entitlements->limitsAndCatalogue($plan);
             foreach ($plan === PlanId::Free ? [null] : self::INTERVALS as $interval) {
-                $price = $prices[$interval] ?? null;
+                $price = $interval === null ? null : ($stripe['prices'][$interval] ?? null);
                 $plans[] = [
                     'plan_id' => $plan->value,
                     'interval' => $interval,
@@ -39,7 +61,7 @@ final class SubscriptionCatalogue
             }
         }
 
-        return ['billing_available' => false, 'plans' => $plans];
+        return ['billing_available' => $available, 'plans' => $plans];
     }
 
     /**

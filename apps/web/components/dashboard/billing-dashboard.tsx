@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { useSession } from '@/lib/auth';
 import { ApiError } from '@/lib/browser-api';
-import { getBillingOverview, openTestPortal, type BillingOverview, type PlanOption } from '@/lib/billing';
+import { getBillingOverview, openTestCheckout, openTestPortal, type BillingOverview, type CheckoutReturn, type Interval, type PlanOption } from '@/lib/billing';
 import { DashboardNavigation } from './dashboard-navigation';
 
 const statusLabels = {
@@ -65,10 +65,42 @@ function SubscriptionDetails({ subscription, reconciliation }: Pick<BillingOverv
   </section>;
 }
 
-function PlanComparison({ catalogue }: Pick<BillingOverview, 'catalogue'>) {
+function PlanComparison({ catalogue, canCheckout, origin, onExpired }: Pick<BillingOverview, 'catalogue'> & {
+  canCheckout: boolean; origin: string; onExpired: () => void;
+}) {
+  const [opening, setOpening] = useState<Interval | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+
+  async function checkout(interval: Interval) {
+    if (request.current || !canCheckout) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setOpening(interval);
+    setError(null);
+    try {
+      const url = await openTestCheckout(origin, interval, controller.signal);
+      if (!controller.signal.aborted) window.location.assign(url);
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      request.current = null;
+      setOpening(null);
+      if (failure instanceof ApiError && failure.status === 401) onExpired();
+      else if (failure instanceof ApiError && failure.status === 409) {
+        setError('Checkout is blocked by existing billing activity or account eligibility. Check your billing details before trying again.');
+      } else if (failure instanceof ApiError && failure.status === 429) {
+        setError(failure.message);
+      } else {
+        setError('We couldn’t open test Checkout. Please try the same option again.');
+      }
+    }
+  }
+
   return <section className="space-y-3">
     <h2 className="text-2xl font-medium tracking-tight">Compare plans</h2>
     {!catalogue.billing_available && <p>Pro subscriptions aren’t available to purchase yet.</p>}
+    {catalogue.billing_available && <p>Test Checkout only. No live charge will be made.</p>}
     <ul className="dashboard-grid">
       {catalogue.plans.map(option => {
         const interval = option.interval === 'month' ? 'monthly' : 'yearly';
@@ -78,9 +110,16 @@ function PlanComparison({ catalogue }: Pick<BillingOverview, 'catalogue'>) {
             ? `${new Intl.NumberFormat('en', { style: 'currency', currency: option.price.currency }).format(option.price.amount_minor / 100)} / ${option.interval}`
             : option.interval ? 'Pricing unavailable' : 'No subscription required'}</p>
           <Allowances features={option.features} />
+          {catalogue.billing_available && option.interval && option.price && <button
+            type="button" className="button button-secondary mt-4" disabled={!canCheckout || opening !== null}
+            onClick={() => { if (option.interval) void checkout(option.interval); }}>
+            {opening === option.interval ? 'Opening test Checkout…' : `Choose Pro ${interval}`}
+          </button>}
         </li>;
       })}
     </ul>
+    {opening && <p role="status">Opening Stripe test Checkout…</p>}
+    {error && <p role="alert">{error}</p>}
   </section>;
 }
 
@@ -122,7 +161,7 @@ type BillingState =
   | { status: 'loading' | 'error' | 'expired' }
   | { status: 'ready'; data: BillingOverview };
 
-function AccountBilling({ origin }: { origin: string }) {
+function AccountBilling({ origin, checkoutReturn }: { origin: string; checkoutReturn?: CheckoutReturn }) {
   const [state, setState] = useState<BillingState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -142,6 +181,14 @@ function AccountBilling({ origin }: { origin: string }) {
 
   const data = state.status === 'ready' ? state.data : null;
   const option = data?.catalogue.plans.find(option => option.plan_id === data.effective_plan);
+  const verifiedPayment = data?.effective_plan === 'pro' && !!data.subscription?.paid_through_at
+    && data.reconciliation === 'none';
+
+  function refresh() {
+    setState({ status: 'loading' });
+    setAttempt(value => value + 1);
+  }
+
   return <div className="account-shell dashboard-shell">
     <a className="skip-link" href="#billing-main">Skip to billing</a>
     <header className="dashboard-header"><Link className="account-brand" href="/">nought.one</Link></header>
@@ -152,12 +199,16 @@ function AccountBilling({ origin }: { origin: string }) {
       {state.status === 'expired' && <p role="status">Your session has ended. <Link className="underline" href="/login">Sign in</Link></p>}
       {state.status === 'error' && <div className="space-y-3">
         <p role="alert">We couldn’t load your billing information.</p>
-        <button type="button" className="button button-secondary" onClick={() => {
-          setState({ status: 'loading' });
-          setAttempt(value => value + 1);
-        }}>Try again</button>
+        <button type="button" className="button button-secondary" onClick={refresh}>Try again</button>
       </div>}
       {data && option && <div className="space-y-6">
+        {checkoutReturn === 'cancelled' && <p role="status">Checkout was cancelled. You can choose a plan again when you’re ready.</p>}
+        {checkoutReturn === 'returned' && <section className="dashboard-card space-y-3">
+          <h2>Checkout return</h2>
+          <p role="status">{verifiedPayment ? 'Your billing account shows a verified payment and Pro access.'
+            : 'Payment verification is pending. Returning from Checkout does not confirm payment.'}</p>
+          {!verifiedPayment && <button type="button" className="button button-secondary" onClick={refresh}>Check payment status</button>}
+        </section>}
         <div className="grid gap-5 md:grid-cols-2">
           <section className="dashboard-card space-y-3">
             <h2>Current plan: {planNames[data.effective_plan]}</h2>
@@ -167,18 +218,21 @@ function AccountBilling({ origin }: { origin: string }) {
           </section>
           <SubscriptionDetails subscription={data.subscription} reconciliation={data.reconciliation} />
         </div>
-        <PlanComparison catalogue={data.catalogue} />
+        <PlanComparison catalogue={data.catalogue} origin={origin}
+          canCheckout={data.catalogue.billing_available && data.effective_plan === 'free'
+            && data.reconciliation === 'none' && checkoutReturn !== 'returned'}
+          onExpired={() => setState({ status: 'expired' })} />
         <ManageSubscription origin={origin} available={data.management.portal_available} onExpired={() => setState({ status: 'expired' })} />
       </div>}
     </main>
   </div>;
 }
 
-export function BillingDashboard({ origin }: { origin: string }) {
+export function BillingDashboard({ origin, checkoutReturn }: { origin: string; checkoutReturn?: CheckoutReturn }) {
   const session = useSession(origin);
   useEffect(() => { if (session.status === 'guest') window.location.replace('/login'); }, [session.status]);
 
-  if (session.status === 'authenticated') return <AccountBilling key={session.user.id} origin={origin} />;
+  if (session.status === 'authenticated') return <AccountBilling key={session.user.id} origin={origin} checkoutReturn={checkoutReturn} />;
   return <main className="card-state">
     <span className="state-brand">nought.one</span>
     {session.status === 'error' ? <>

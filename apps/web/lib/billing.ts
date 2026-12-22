@@ -4,7 +4,8 @@ export const subscriptionStatuses = [
   'active', 'past_due', 'canceled', 'unpaid', 'incomplete', 'incomplete_expired', 'trialing', 'paused',
 ] as const;
 
-type Interval = 'month' | 'year';
+export type Interval = 'month' | 'year';
+export type CheckoutReturn = 'returned' | 'cancelled';
 type Plan = 'free' | 'pro';
 type Subscription = {
   status: (typeof subscriptionStatuses)[number] | null;
@@ -94,6 +95,19 @@ export function parseBillingOverview(response: unknown): BillingOverview {
 
 export async function getBillingOverview(origin: string, signal: AbortSignal): Promise<BillingOverview> {
   return parseBillingOverview(await apiRequest<unknown>(origin, '/api/v1/me/billing', { signal }));
+}
+
+export async function openTestCheckout(origin: string, interval: Interval, signal: AbortSignal): Promise<string> {
+  const response = await apiRequest<unknown>(origin, '/api/v1/billing/checkout', {
+    method: 'POST', data: { plan_id: 'pro', interval }, signal,
+  });
+  const url = object(response) ? response.url : null;
+  // Accept only the hosted test Checkout URL shape used by the backend, including Stripe's optional fragment.
+  if (typeof url === 'string' && url.trim() === url) {
+    const match = /^https:\/\/checkout\.stripe\.com\/c\/pay\/(cs_test_[A-Za-z0-9]{1,200})(?:#[A-Za-z0-9%._~!$&'()*+,;=:@/?-]+)?$/.exec(url);
+    if (match && object(response) && match[1] === response.session_id) return url;
+  }
+  throw new Error('Invalid test Checkout URL.');
 }
 
 export async function openTestPortal(origin: string, signal: AbortSignal): Promise<string> {

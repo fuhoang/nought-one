@@ -45,6 +45,7 @@ class TestCheckoutTest extends TestCase
             ],
         ]);
         Route::prefix('api')->middleware('api')->group(base_path('routes/api.php'));
+        Route::getRoutes()->refreshNameLookups();
         $this->withHeaders(['Origin' => 'http://localhost:3000']);
         Http::preventStrayRequests();
     }
@@ -57,6 +58,30 @@ class TestCheckoutTest extends TestCase
             ->withSession(['auth_version' => 1])
             ->postJson(self::ENDPOINT, self::SELECTION)->assertUnauthorized();
         $this->assertDatabaseCount('test_checkouts', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_only_an_eligible_browser_session_sees_sandbox_prices(): void
+    {
+        Http::fake();
+        $user = User::factory()->create();
+        $overview = '/api/v1/me/billing';
+        $this->actingAs($user, 'web')->getJson($overview)->assertOk()
+            ->assertJsonPath('data.catalogue.billing_available', true)
+            ->assertJsonPath('data.catalogue.plans.1.price', ['amount_minor' => 100, 'currency' => 'GBP'])
+            ->assertJsonPath('data.catalogue.plans.2.price', ['amount_minor' => 1000, 'currency' => 'GBP'])
+            ->assertJsonPath('data.enforcement_enabled', false)
+            ->assertJsonMissingPath('data.catalogue.plans.1.price.price_id');
+
+        $this->getJson('/api/v1/billing/plans')->assertOk()
+            ->assertJsonPath('billing_available', false)->assertJsonPath('plans.1.price', null);
+        $this->getJson($overview, ['Origin' => 'http://example.test'])->assertOk()
+            ->assertJsonPath('data.catalogue.billing_available', false);
+
+        config(['billing.checkout_enabled' => false]);
+        $this->getJson($overview)->assertOk()->assertJsonPath('data.catalogue.billing_available', false);
+        config(['billing.checkout_enabled' => true, 'billing.stripe.mode' => 'live']);
+        $this->getJson($overview)->assertOk()->assertJsonPath('data.catalogue.billing_available', false);
         Http::assertNothingSent();
     }
 
@@ -124,6 +149,7 @@ class TestCheckoutTest extends TestCase
         }
 
         $this->actingAs($user, 'web')->postJson(self::ENDPOINT, self::SELECTION)->assertConflict();
+        $this->getJson('/api/v1/me/billing')->assertOk()->assertJsonPath('data.catalogue.billing_available', false);
         Http::assertNothingSent();
         $this->assertDatabaseCount('test_checkouts', 0);
     }
@@ -292,6 +318,22 @@ class TestCheckoutTest extends TestCase
         $this->assertNull($slot->session_id);
         $this->postJson(self::ENDPOINT, self::SELECTION)->assertOk();
         $this->assertDatabaseHas('test_checkouts', ['attempt_id' => $slot->attempt_id, 'session_id' => 'cs_test_Fictional']);
+        $sessions = Http::recorded(fn (Request $request) => $request->url() === 'https://api.stripe.com/v1/checkout/sessions')->values();
+        $this->assertCount(2, $sessions);
+        $this->assertSame($sessions[0][0]->data(), $sessions[1][0]->data());
+    }
+
+    public function test_legacy_reservation_replays_with_its_original_return_urls(): void
+    {
+        $user = User::factory()->create();
+        $attempt = (string) Str::uuid();
+        DB::table('test_checkouts')->insert([
+            'user_id' => $user->id, 'stripe_account' => 'acct_Fictional', 'price_id' => 'price_Month',
+            'attempt_id' => $attempt, 'customer_id' => 'cus_Fictional', 'expires_at' => time() + 7200,
+        ]);
+        $this->fakeStripe('month', legacyReturn: true);
+        $this->actingAs($user, 'web')->postJson(self::ENDPOINT, self::SELECTION)->assertOk();
+        $this->assertDatabaseHas('test_checkouts', ['attempt_id' => $attempt, 'session_id' => 'cs_test_Fictional']);
     }
 
     public function test_abandoned_unknown_outcome_cannot_start_a_new_attempt(): void
@@ -387,9 +429,9 @@ class TestCheckoutTest extends TestCase
         ];
     }
 
-    private function fakeStripe(string $interval, bool $customerTimeout = false, bool $wrongOwner = false, string $checkoutUrl = 'https://checkout.stripe.com/c/pay/cs_test_Fictional#fictional', ?\Closure $duringCustomer = null, string $retrievedStatus = 'open', ?array $priceOverrides = [], ?\Closure $duringPrice = null): void
+    private function fakeStripe(string $interval, bool $customerTimeout = false, bool $wrongOwner = false, string $checkoutUrl = 'https://checkout.stripe.com/c/pay/cs_test_Fictional#fictional', ?\Closure $duringCustomer = null, string $retrievedStatus = 'open', ?array $priceOverrides = [], ?\Closure $duringPrice = null, bool $legacyReturn = false): void
     {
-        Http::fake(function (Request $request) use ($interval, &$customerTimeout, $wrongOwner, $checkoutUrl, &$duringCustomer, $retrievedStatus, &$priceOverrides, $duringPrice) {
+        Http::fake(function (Request $request) use ($interval, &$customerTimeout, $wrongOwner, $checkoutUrl, &$duringCustomer, $retrievedStatus, &$priceOverrides, $duringPrice, $legacyReturn) {
             $this->assertTrue($request->hasHeader('Authorization', 'Bearer sk_test_Fictional'));
             $this->assertSame('api.stripe.com', parse_url($request->url(), PHP_URL_HOST));
             $path = parse_url($request->url(), PHP_URL_PATH);
@@ -439,7 +481,8 @@ class TestCheckoutTest extends TestCase
                 $this->assertTrue($request->hasHeader('Idempotency-Key', 'nought-checkout-'.$reservation->attempt_id));
                 $this->assertSame($price, $request['line_items'][0]['price']);
                 $this->assertSame('cus_Fictional', $request['customer']);
-                $this->assertSame('http://localhost:3000/', $request['success_url']);
+                $this->assertSame('http://localhost:3000/'.($legacyReturn ? '' : 'dashboard/billing?checkout=returned'), $request['success_url']);
+                $this->assertSame('http://localhost:3000/'.($legacyReturn ? '' : 'dashboard/billing?checkout=cancelled'), $request['cancel_url']);
             } else {
                 $this->assertSame('/v1/checkout/sessions/cs_test_Fictional', $path);
             }

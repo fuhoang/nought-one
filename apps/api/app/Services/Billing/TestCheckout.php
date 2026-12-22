@@ -73,14 +73,16 @@ final class TestCheckout
 
         $recheck();
         abort_if(time() >= $row->expires_at - 3600, 409, 'Checkout requires reconciliation.');
+        // Keep the original Stripe payload for legacy UUIDv4 attempts so idempotent replays still work.
+        $returnBase = Str::isUuid($row->attempt_id, 7) ? 'http://localhost:3000/dashboard/billing' : null;
         $session = $this->stripe->request('/checkout/sessions', [
             'mode' => 'subscription',
             'customer' => $customerId,
             'client_reference_id' => $row->attempt_id,
             'line_items' => [['price' => $row->price_id, 'quantity' => 1]],
             'expires_at' => $row->expires_at,
-            'success_url' => 'http://localhost:3000/',
-            'cancel_url' => 'http://localhost:3000/',
+            'success_url' => $returnBase === null ? 'http://localhost:3000/' : $returnBase.'?checkout=returned',
+            'cancel_url' => $returnBase === null ? 'http://localhost:3000/' : $returnBase.'?checkout=cancelled',
         ], 'nought-checkout-'.$row->attempt_id);
 
         $this->validateSession($session, $row, $customerId);
@@ -120,7 +122,7 @@ final class TestCheckout
     private function newAttempt(string $priceId): array
     {
         return [
-            'attempt_id' => (string) Str::uuid(),
+            'attempt_id' => (string) Str::uuid7(),
             'price_id' => $priceId,
             'expires_at' => time() + 7200,
             'session_id' => null,
