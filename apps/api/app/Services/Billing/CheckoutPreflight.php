@@ -39,8 +39,7 @@ final class CheckoutPreflight
             409, 'Existing billing account requires reconciliation before Checkout.');
 
         $coverage = AccountEntitlement::on($connection->getName())->find($accountId);
-        abort_if($coverage?->suspended_at !== null || $coverage?->revoked_at !== null
-            || $this->entitlements->effectivePlan($coverage, $at) === PlanId::Pro,
+        abort_unless(self::permitsCoverage($coverage, $this->entitlements->effectivePlan($coverage, $at)),
             409, 'Account is not eligible for Checkout.');
 
         return [
@@ -51,5 +50,10 @@ final class CheckoutPreflight
             'interval' => $interval,
             'price_id' => $stripe['prices'][$interval]['price_id'],
         ];
+    }
+
+    public static function permitsCoverage(?AccountEntitlement $coverage, PlanId $plan): bool
+    {
+        return $coverage?->suspended_at === null && $coverage?->revoked_at === null && $plan !== PlanId::Pro;
     }
 }

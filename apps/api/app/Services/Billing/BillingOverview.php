@@ -17,7 +17,7 @@ final class BillingOverview
     ) {}
 
     /** @return array<string, mixed> */
-    public function forUser(User $user, bool $portalAvailable): array
+    public function forUser(User $user, bool $portalAvailable, bool $hasBrowserCheckout): array
     {
         $at = CarbonImmutable::now('UTC');
         $coverage = $user->accountEntitlement()->first();
@@ -70,7 +70,8 @@ final class BillingOverview
                 default => 'none',
             },
             'management' => ['portal_available' => $portalAvailable],
-            'catalogue' => $this->catalogue->publicPlans(),
+            'catalogue' => $this->catalogue->browserPlans($hasBrowserCheckout && $customer === null
+                && CheckoutPreflight::permitsCoverage($coverage, $plan)),
         ];
     }
 
