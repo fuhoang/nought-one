@@ -66,7 +66,7 @@ final class BillingOverview
             'subscription' => $billing,
             'reconciliation' => match (true) {
                 $subscriptions->count() > 1 => 'unavailable',
-                $this->hasPendingPayment($user, $customer, $subscription) => 'pending',
+                $this->hasPendingPayment($user, $customer, $subscription, $at) => 'pending',
                 default => 'none',
             },
             'management' => ['portal_available' => $portalAvailable],
@@ -95,7 +95,7 @@ final class BillingOverview
             ? $intervals->first() : null;
     }
 
-    private function hasPendingPayment(User $user, ?object $customer, ?object $subscription): bool
+    private function hasPendingPayment(User $user, ?object $customer, ?object $subscription, CarbonImmutable $at): bool
     {
         $db = $user->getConnection();
         $association = $db->table('test_checkouts as checkout')
@@ -107,12 +107,20 @@ final class BillingOverview
                     ->on('association.provider_customer_id', '=', 'checkout.customer_id')
                     ->on('association.provider_price_id', '=', 'checkout.price_id');
             })
-            ->where('checkout.user_id', $user->getKey())->first(['association.*']);
+            ->where('checkout.user_id', $user->getKey())->first(['association.*', 'checkout.expires_at as checkout_expires_at']);
         if ($association === null || ($customer !== null && (! $customer->test_webhook_owned
             || $customer->provider_account_id !== $association->provider_account_id
             || $customer->provider_customer_id !== $association->provider_customer_id))
             || ($subscription !== null && ($subscription->provider_subscription_id !== $association->provider_subscription_id
                 || $subscription->provider_price_id !== $association->provider_price_id))) {
+            return false;
+        }
+
+        // The reservation deadline bounds the initial pending display, not renewal evidence or retry eligibility.
+        if ($subscription === null && $association->checkout_expires_at <= $at->timestamp) {
+            return false;
+        }
+        if ($subscription?->lifecycle_event_at !== null && in_array($subscription->status, ['canceled', 'incomplete_expired'], true)) {
             return false;
         }
 
@@ -126,10 +134,21 @@ final class BillingOverview
             return false;
         }
 
-        return $this->subscriptionReceipts($user, $association, $association)
+        $pending = $this->subscriptionReceipts($user, $association, $association)
             ->where('outcome', 'pending')->whereIn('facts->type', ['invoice.paid', 'invoice.payment_succeeded'])
+            ->whereRaw("jsonb_typeof(facts->'start') = 'number' and jsonb_typeof(facts->'end') = 'number'")
+            ->whereRaw("facts->'start' > '0'::jsonb and facts->'end' > facts->'start'")
+            ->whereRaw("facts->'end' > to_jsonb(cast(? as bigint))", [$at->timestamp])
             ->whereNotExists(fn (Builder $periods) => $periods->from('billing_periods')
-                ->whereRaw("provider_invoice_id = (stripe_test_webhook_events.facts->>'invoice')"))
-            ->exists();
+                ->whereRaw("provider_invoice_id = (stripe_test_webhook_events.facts->>'invoice')"));
+
+        if ($subscription !== null) {
+            $pending->whereNotExists(fn (Builder $periods) => $periods->from('billing_periods')
+                ->where('billing_subscription_id', $subscription->id)->where('verified_paid', true)
+                ->whereRaw("to_jsonb(extract(epoch from starts_at)) <= stripe_test_webhook_events.facts->'start'")
+                ->whereRaw("to_jsonb(extract(epoch from ends_at)) >= stripe_test_webhook_events.facts->'end'"));
+        }
+
+        return $pending->exists();
     }
 }
