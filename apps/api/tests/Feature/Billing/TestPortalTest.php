@@ -223,6 +223,32 @@ class TestPortalTest extends TestCase
         Http::assertSentCount(1);
     }
 
+    public function test_portal_withholds_the_provider_url_when_ownership_is_revoked_during_session_creation(): void
+    {
+        $user = $this->provisioned();
+        Http::fake([
+            'https://api.stripe.com/v1/account' => Http::response(['object' => 'account', 'id' => 'acct_Test']),
+            'https://api.stripe.com/v1/customers/cus_Own' => Http::response([
+                'object' => 'customer', 'id' => 'cus_Own', 'livemode' => false,
+                'metadata' => ['nought_account' => $user->id, 'nought_reservation' => (string) Str::uuid()],
+            ]),
+            'https://api.stripe.com/v1/billing_portal/sessions' => function (Request $request) use ($user) {
+                $this->assertSame('POST', $request->method());
+                $this->assertEquals(self::PARAMETERS, $request->data());
+                $this->assertSame(1, DB::table('billing_customers')->where('user_id', $user->id)
+                    ->where('test_webhook_owned', true)->update(['test_webhook_owned' => false]));
+
+                return Http::response(self::PARAMETERS + [
+                    'object' => 'billing_portal.session', 'id' => 'bps_Test', 'livemode' => false, 'url' => self::URL,
+                ]);
+            },
+        ]);
+
+        $this->postJson(self::ENDPOINT)->assertConflict()->assertJsonMissingPath('url')
+            ->assertDontSee(self::URL)->assertDontSee('cus_Own');
+        Http::assertSentCount(3);
+    }
+
     private function provider(User $user, array $changes = []): void
     {
         $account = ['object' => 'account', 'id' => 'acct_Test'];

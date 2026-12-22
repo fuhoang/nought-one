@@ -21,21 +21,25 @@ Public billing_available remains false. Do not enable on Railway.
 ## Trust boundary and threat model
 
 The controller rejects bearer-only access, stale sessions and client overrides.
-The service reads only the authenticated user's unique test_checkouts slot.
-Missing or unresolved Customer IDs require reconciliation. A missing Checkout
-Session does not imply uncertain Customer creation: Checkout separately persists
-the verified Customer before requesting that Session. Reject a different Stripe
-account, suspension, revocation, any legacy billing_customers row for this user
-or a conflicting legacy owner of this provider pair. Phase 11 has no mode marker;
-never merge or backfill. Neither mapping proves subscription coverage.
+The authenticated user's unique `test_checkouts` slot anchors ownership. Portal
+also requires a webhook-owned `billing_customers` row for the same user, Stripe
+account and Customer, an exact signed Checkout association (including attempt,
+Session and Price), the linked subscription, and a verified paid period. Missing,
+unresolved or conflicting evidence fails closed, as do suspension and revocation.
+Legacy mappings are not accepted, merged or backfilled. A reservation alone is
+not payment evidence; Checkout completion only associates identities and does
+not grant Pro. Stripe-backed entitlement activation requires verified paid-period
+evidence.
 
 Through the shared pinned-version gateway, verify GET /account, then retrieve
 the exact Customer using the same test credential. Require a non-deleted test
 Customer with matching nought_account and UUID nought_reservation metadata.
 Checkout rotates attempt IDs on expiry without replacing Customer metadata;
 the original reservation is not the current ownership key. Recheck account
-version, restrictions, mapping and configuration between calls and before
-release. No locks span HTTP. Concurrent external changes cannot be made atomic.
+version, restrictions, mapping and configuration between calls and again after
+the provider POST, before releasing the URL. If ownership changed while the POST
+was in flight, return a conflict without the URL. No locks span HTTP; Stripe may
+have created a session even when the application withholds its URL.
 
 POST /billing_portal/sessions with that Customer, approved configuration and
 fixed http://localhost:3000/ return URL. Verify billing_portal.session type,
@@ -54,10 +58,12 @@ a deliberate new request re-verifies ownership and creates a new link. It
 does not invalidate earlier links. Do not mark billing failed.
 
 **A Portal return is not evidence of payment, cancellation or renewal.**
-No dashboard, card collection, cancellation command, plan change, notifications,
-retention or entitlement writes. No Portal capabilities assumed. Phase 13.4
-needs authenticated, mode-scoped provider events, explicit ownership resolution
-and replay-safe reconciliation before projecting changes. Phase 13.5 owns UI.
+The Portal route does not write payment, cancellation, renewal, or entitlement
+state. Phase 13.4 projects changes from authenticated, mode-scoped provider
+events with explicit ownership and replay-safe reconciliation. Phase 13.5 owns
+the dashboard UI and does not present historical pending evidence as current.
+Production billing and commercial enforcement remain disabled. Real Stripe
+subscription and invoice lifecycle verification is a separate prelaunch gate.
 
 ## Verification
 
