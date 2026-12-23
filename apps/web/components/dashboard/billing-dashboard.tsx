@@ -58,6 +58,8 @@ function SubscriptionDetails({ subscription, reconciliation }: Pick<BillingOverv
             {subscription.grace_until_at && <div><dt className="font-semibold">Access grace period ends</dt><dd><BillingDate value={subscription.grace_until_at} /></dd></div>}
           </dl>
           <p className="text-sm text-[#555]">Paid through marks the end of the verified paid period, not a scheduled payment.</p>
+          {(subscription.cancel_at_period_end || subscription.status === 'canceled') &&
+            <p>Cancellation does not erase the verified paid period shown here. Your current plan is shown separately.</p>}
         </> : <p>No verified Stripe payment.</p>}
       </>}
     {reconciliation === 'pending' && <p>Payment confirmation is pending.</p>}
@@ -88,7 +90,7 @@ function PlanComparison({ catalogue, canCheckout, origin, onExpired }: Pick<Bill
       setOpening(null);
       if (failure instanceof ApiError && failure.status === 401) onExpired();
       else if (failure instanceof ApiError && failure.status === 409) {
-        setError('Checkout is blocked by existing billing activity or account eligibility. Check your billing details before trying again.');
+        setError('Checkout couldn’t open for this selection. If you already started Checkout, choose the same monthly or yearly plan to try to resume it. You can’t switch while that session is still open. If the original selection is also blocked, check your billing details before trying again.');
       } else if (failure instanceof ApiError && failure.status === 429) {
         setError(failure.message);
       } else {
@@ -118,13 +120,14 @@ function PlanComparison({ catalogue, canCheckout, origin, onExpired }: Pick<Bill
         </li>;
       })}
     </ul>
-    {opening && <p role="status">Opening Stripe test Checkout…</p>}
+    <p role="status" className="empty:sr-only">{opening ? 'Opening Stripe test Checkout…' : ''}</p>
     {error && <p role="alert">{error}</p>}
   </section>;
 }
 
 function ManageSubscription({ origin, available, onExpired }: { origin: string; available: boolean; onExpired: () => void }) {
-  const [state, setState] = useState<'idle' | 'opening' | 'error'>('idle');
+  const [opening, setOpening] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
 
@@ -132,16 +135,23 @@ function ManageSubscription({ origin, available, onExpired }: { origin: string; 
     if (request.current || !available) return;
     const controller = new AbortController();
     request.current = controller;
-    setState('opening');
+    setOpening(true);
+    setMessage(null);
     try {
       const url = await openTestPortal(origin, controller.signal);
       if (!controller.signal.aborted) window.location.assign(url);
     } catch (error) {
       if (controller.signal.aborted) return;
-      if (error instanceof ApiError && error.status === 401) onExpired();
-      else setState('error');
-    } finally {
       request.current = null;
+      setOpening(false);
+      if (error instanceof ApiError && error.status === 401) onExpired();
+      else if (error instanceof ApiError && (error.status === 404 || error.status === 409)) {
+        setMessage('The test portal is no longer available for this request. Refresh billing to check whether you can open it.');
+      } else if (error instanceof ApiError && error.status === 429) {
+        setMessage(error.message);
+      } else {
+        setMessage('We couldn’t open the test portal. Please try again.');
+      }
     }
   }
 
@@ -149,17 +159,28 @@ function ManageSubscription({ origin, available, onExpired }: { origin: string; 
     <h2>Manage subscription</h2>
     {available ? <>
       <p>Open the Stripe test portal for this account.</p>
-      <button type="button" className="button button-secondary" disabled={state === 'opening'} onClick={manage}>
-        {state === 'opening' ? 'Opening test portal…' : 'Manage subscription'}
+      <button type="button" className="button button-secondary" disabled={opening} onClick={manage}>
+        {opening ? 'Opening test portal…' : 'Manage subscription'}
       </button>
-      {state === 'error' && <p role="alert">We couldn’t open the test portal. Please try again.</p>}
-    </> : <p>Online subscription management isn’t available for this account.</p>}
+      <p role="status" className="empty:sr-only">{opening ? 'Opening the Stripe test portal…' : ''}</p>
+      {message && <p role="alert">{message}</p>}
+    </> : <>
+      <p>Online subscription management isn’t available for this account.</p>
+      <p>The test portal must be enabled, and we must be able to verify that the account owns a test subscription with a paid period.</p>
+    </>}
   </section>;
 }
 
 type BillingState =
   | { status: 'loading' | 'error' | 'expired' }
   | { status: 'ready'; data: BillingOverview };
+
+function checkoutPaymentStatus(data: BillingOverview): string {
+  if (data.reconciliation === 'unavailable') return 'We can’t verify payment because we couldn’t confirm a single subscription for this account.';
+  if (data.reconciliation === 'pending') return 'Payment verification is pending. Check again for an update.';
+  if (data.subscription?.paid_through_at) return 'Your account has a verified test payment for the period shown below.';
+  return 'No payment has been verified for this account. If you completed Checkout, check again before trying to pay again.';
+}
 
 function AccountBilling({ origin, checkoutReturn }: { origin: string; checkoutReturn?: CheckoutReturn }) {
   const [state, setState] = useState<BillingState>({ status: 'loading' });
@@ -179,12 +200,22 @@ function AccountBilling({ origin, checkoutReturn }: { origin: string; checkoutRe
     if (state.status === 'expired') window.location.replace('/login');
   }, [state.status]);
 
+  useEffect(() => {
+    function restore(event: PageTransitionEvent) {
+      if (!event.persisted) return;
+      setState({ status: 'loading' });
+      setAttempt(value => value + 1);
+    }
+    window.addEventListener('pageshow', restore);
+    return () => window.removeEventListener('pageshow', restore);
+  }, []);
+
   const data = state.status === 'ready' ? state.data : null;
   const option = data?.catalogue.plans.find(option => option.plan_id === data.effective_plan);
-  const verifiedPayment = data?.effective_plan === 'pro' && !!data.subscription?.paid_through_at
-    && data.reconciliation === 'none';
+  const returned = checkoutReturn === 'returned';
 
   function refresh() {
+    if (state.status === 'loading' || state.status === 'expired') return;
     setState({ status: 'loading' });
     setAttempt(value => value + 1);
   }
@@ -195,20 +226,24 @@ function AccountBilling({ origin, checkoutReturn }: { origin: string; checkoutRe
     <main id="billing-main" tabIndex={-1} className="dashboard-main">
       <DashboardNavigation current="billing" />
       <div className="dashboard-heading"><h1>Billing</h1></div>
-      {state.status === 'loading' && <p role="status">Loading billing…</p>}
+      {!returned && state.status === 'loading' && <p role="status">Loading billing…</p>}
       {state.status === 'expired' && <p role="status">Your session has ended. <Link className="underline" href="/login">Sign in</Link></p>}
-      {state.status === 'error' && <div className="space-y-3">
+      {!returned && state.status === 'error' && <div className="space-y-3">
         <p role="alert">We couldn’t load your billing information.</p>
         <button type="button" className="button button-secondary" onClick={refresh}>Try again</button>
       </div>}
+      {returned && state.status !== 'expired' && <section className="dashboard-card mb-6 space-y-3">
+        <h2>Checkout return</h2>
+        <p>Returning from Checkout does not confirm payment.</p>
+        <p role="status">{state.status === 'loading' ? 'Checking payment status…' : data ? checkoutPaymentStatus(data) : ''}</p>
+        {state.status === 'error' && <p role="alert">We couldn’t check your payment status. Try checking again.</p>}
+        <button type="button" className="button button-secondary aria-disabled:cursor-wait aria-disabled:opacity-60"
+          aria-disabled={state.status === 'loading'} onClick={refresh}>
+          Check payment status
+        </button>
+      </section>}
       {data && option && <div className="space-y-6">
-        {checkoutReturn === 'cancelled' && <p role="status">Checkout was cancelled. You can choose a plan again when you’re ready.</p>}
-        {checkoutReturn === 'returned' && <section className="dashboard-card space-y-3">
-          <h2>Checkout return</h2>
-          <p role="status">{verifiedPayment ? 'Your billing account shows a verified payment and Pro access.'
-            : 'Payment verification is pending. Returning from Checkout does not confirm payment.'}</p>
-          {!verifiedPayment && <button type="button" className="button button-secondary" onClick={refresh}>Check payment status</button>}
-        </section>}
+        {checkoutReturn === 'cancelled' && <p role="status">You left Checkout. The original Stripe Checkout session may still be open. Choose the same monthly or yearly plan to try to resume it.</p>}
         <div className="grid gap-5 md:grid-cols-2">
           <section className="dashboard-card space-y-3">
             <h2>Current plan: {planNames[data.effective_plan]}</h2>
@@ -220,7 +255,7 @@ function AccountBilling({ origin, checkoutReturn }: { origin: string; checkoutRe
         </div>
         <PlanComparison catalogue={data.catalogue} origin={origin}
           canCheckout={data.catalogue.billing_available && data.effective_plan === 'free'
-            && data.reconciliation === 'none' && checkoutReturn !== 'returned'}
+            && data.reconciliation === 'none' && !returned}
           onExpired={() => setState({ status: 'expired' })} />
         <ManageSubscription origin={origin} available={data.management.portal_available} onExpired={() => setState({ status: 'expired' })} />
       </div>}

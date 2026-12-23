@@ -56,6 +56,7 @@ test('real Free overview links from Your cards, with accessible responsive navig
   await expect(page.getByRole('heading', { name: 'Pro yearly' })).toBeVisible();
   await expect(page.getByText('Pricing unavailable')).toHaveCount(2);
   await expect(page.getByText('Online subscription management isn’t available for this account.')).toBeVisible();
+  await expect(page.getByText(/we must be able to verify that the account owns a test subscription with a paid period/)).toBeVisible();
   await expect(page.getByRole('button', { name: /checkout|manage subscription/i })).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
@@ -103,6 +104,8 @@ test('pending payment remains unverified and unavailable pricing is not advertis
   await expect(page.getByText('Paid through', { exact: true })).toHaveCount(0);
   await expect(page.getByText('Pricing unavailable')).toHaveCount(2);
   await expect(page.getByText('£9.99', { exact: false })).toHaveCount(0);
+  await expect(page.getByText(/we must be able to verify that the account owns a test subscription with a paid period/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Manage subscription' })).toHaveCount(0);
 });
 
 for (const scenario of [
@@ -118,6 +121,10 @@ for (const scenario of [
     await page.goto('/dashboard/billing');
     for (const message of scenario.expected) await expect(page.getByText(message, { exact: true })).toBeVisible();
     await expect(page.getByText('Paid through', { exact: true })).toBeVisible();
+    if (scenario.subscription.cancel_at_period_end || scenario.subscription.status === 'canceled') {
+      await expect(page.getByText(/Cancellation does not erase the verified paid period/)).toBeVisible();
+      await expect(page.locator('time').filter({ hasText: /23 Jan 2027/ })).toHaveAttribute('datetime', paidSubscription.paid_through_at!);
+    }
     if (scenario.subscription.status === 'canceled') await expect(page.getByText(/cancellation scheduled|status: unpaid/i)).toHaveCount(0);
   });
 }
@@ -165,33 +172,51 @@ test('a guest and a session expired during the overview read go to sign in', asy
   await expect(page.getByRole('heading', { name: /current plan/i })).toHaveCount(0);
 });
 
-test('test portal requires a click and only opens the validated test URL returned by the existing POST', async ({ context, page, session }) => {
+test('test portal submits once per activation and only opens the validated test URL', async ({ context, page, session, isMobile }) => {
   await signIn(context, session);
   await page.route(billingPath, route => route.fulfill({ json: { data: {
     ...overview, management: { portal_available: true },
   } } }));
   let posts = 0;
+  let release!: () => void;
+  const opening = new Promise<void>(resolve => { release = resolve; });
   const mockPortal = 'https://billing.stripe.com/p/session/test_Fictional';
   await page.route(mockPortal, route => route.fulfill({ contentType: 'text/html', body: '<h1>Mock test portal</h1>' }));
-  await page.route('**/api/v1/billing/portal', route => {
+  await page.route('**/api/v1/billing/portal', async route => {
     expect(route.request().method()).toBe('POST');
     expect(route.request().postDataJSON()).toEqual({});
     expect(route.request().headers()['x-xsrf-token']).toBeTruthy();
     posts++;
-    return route.fulfill({ json: { url: posts === 1 ? 'https://billing.stripe.com/p/session/live_not_allowed' : mockPortal } });
+    if (posts === 1) return route.fulfill({ status: 409, json: { message: 'Private billing details' } });
+    if (posts === 2) return route.fulfill({ json: { url: 'https://billing.stripe.com/p/session/live_not_allowed' } });
+    await opening;
+    return route.fulfill({ json: { url: mockPortal } });
   });
   await page.goto('/dashboard/billing');
   const manage = page.getByRole('button', { name: 'Manage subscription' });
   await expect(manage).toBeEnabled();
   expect(posts).toBe(0);
-  await manage.focus();
-  await page.keyboard.press('Enter');
-  await expect(page.getByRole('main').getByRole('alert')).toHaveText('We couldn’t open the test portal. Please try again.');
+  if (isMobile) await manage.tap();
+  else {
+    await manage.focus();
+    await page.keyboard.press('Enter');
+  }
+  const alert = page.getByRole('main').getByRole('alert');
+  await expect(alert).toContainText('Refresh billing to check whether you can open it.');
   expect(posts).toBe(1);
+  await manage.click();
+  await expect(alert).toHaveText('We couldn’t open the test portal. Please try again.');
+  expect(posts).toBe(2);
   await expect(page).toHaveURL(/\/dashboard\/billing$/);
   await manage.click();
+  const disabled = page.getByRole('button', { name: 'Opening test portal…' });
+  await expect(disabled).toBeDisabled();
+  await expect(page.getByRole('status').filter({ hasText: 'Opening the Stripe test portal' })).toBeVisible();
+  await disabled.click({ force: true });
+  await expect.poll(() => posts).toBe(3);
+  release();
   await expect(page.getByRole('heading', { name: 'Mock test portal' })).toBeVisible();
-  expect(posts).toBe(2);
+  expect(posts).toBe(3);
 });
 
 test('response boundary rejects contradictory periods, lifecycle states and catalogue options', () => {
