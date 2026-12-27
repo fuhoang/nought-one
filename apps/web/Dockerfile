@@ -22,7 +22,9 @@ RUN npm run build
 FROM node:24-bookworm-slim AS production
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 HOSTNAME=0.0.0.0 PORT=3000
-RUN groupadd --gid 10001 app && useradd --uid 10001 --gid app --no-create-home app
+RUN rm -rf /usr/local/lib/node_modules/npm /opt/yarn-* \
+    && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/yarn /usr/local/bin/yarnpkg /usr/local/bin/corepack \
+    && groupadd --gid 10001 app && useradd --uid 10001 --gid app --no-create-home app
 COPY --from=build /app/.next/standalone ./
 COPY --from=build /app/.next/static ./.next/static
 COPY --from=build /app/public ./public

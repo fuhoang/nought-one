@@ -83,6 +83,33 @@ class CardLinkTest extends TestCase
             ->assertOk()->assertExactJson(['data' => []]);
     }
 
+    public function test_long_existing_collection_can_be_reordered_in_full(): void
+    {
+        $card = Card::factory()->create();
+        $links = CardLink::factory()->for($card)->count(105)->create();
+        $ids = $links->pluck('id')->reverse()->values()->all();
+
+        $response = $this->actingAs($card->user)->putJson('/api/v1/cards/'.$card->id.'/links/order', ['link_ids' => $ids]);
+
+        $response->assertOk()->assertJsonCount(105, 'data')
+            ->assertJsonPath('data.0.id', $ids[0])
+            ->assertJsonPath('data.104.id', $ids[104]);
+        $this->assertDatabaseHas('card_links', ['id' => $ids[104], 'position' => 104]);
+    }
+
+    public function test_order_larger_than_the_owned_collection_returns_422_before_item_validation(): void
+    {
+        $card = Card::factory()->create();
+        $link = CardLink::factory()->for($card)->create(['position' => 0]);
+
+        $response = $this->actingAs($card->user)->putJson('/api/v1/cards/'.$card->id.'/links/order', [
+            'link_ids' => [$link->id, ['not a link ID']],
+        ]);
+
+        $response->assertUnprocessable()->assertJsonPath('errors.link_ids.0', 'Provide every link belonging to this card exactly once.');
+        $this->assertDatabaseHas('card_links', ['id' => $link->id, 'position' => 0]);
+    }
+
     #[DataProvider('invalidOrders')]
     public function test_invalid_order_returns_422_and_preserves_all_positions(string $kind): void
     {
@@ -99,6 +126,7 @@ class CardLinkTest extends TestCase
             'unknown' => ['link_ids' => [$first->id, '00000000-0000-4000-8000-000000000001']],
             'invalid uuid' => ['link_ids' => ['bad-id', $second->id]],
             'not list' => ['link_ids' => ['first' => $first->id, 'second' => $second->id]],
+            'numeric object' => ['link_ids' => (object) [$first->id, $second->id]],
             'null' => ['link_ids' => null],
         };
 
@@ -111,7 +139,7 @@ class CardLinkTest extends TestCase
 
     public static function invalidOrders(): array
     {
-        return array_combine($cases = ['missing field', 'empty', 'omitted', 'duplicate', 'foreign', 'unknown', 'invalid uuid', 'not list', 'null'], array_map(fn ($case) => [$case], $cases));
+        return array_combine($cases = ['missing field', 'empty', 'omitted', 'duplicate', 'foreign', 'unknown', 'invalid uuid', 'not list', 'numeric object', 'null'], array_map(fn ($case) => [$case], $cases));
     }
 
     public function test_public_profile_returns_only_visible_links_in_order_and_hiding_takes_effect(): void

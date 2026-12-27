@@ -17,10 +17,13 @@ class AuthController extends Controller
     public function register(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'name' => ['required', 'string', 'max:150'],
-            'email' => ['required', 'email', 'max:255', 'unique:users,email'],
+            'name' => ['bail', 'required', 'string', 'max:150'],
+            'email' => ['bail', 'required', 'string', 'max:255', 'email', 'unique:users,email'],
             'password' => [
+                'bail',
                 'required',
+                'string',
+                'max:4096',
                 'confirmed',
                 Password::min(12)->letters()->mixedCase()->numbers(),
             ],
@@ -53,8 +56,8 @@ class AuthController extends Controller
     public function login(Request $request): JsonResponse
     {
         $credentials = $request->validate([
-            'email' => ['required', 'email'],
-            'password' => ['required', 'string'],
+            'email' => ['bail', 'required', 'string', 'max:255', 'email'],
+            'password' => ['bail', 'required', 'string', 'max:4096'],
         ]);
 
         if (! Auth::attempt($credentials)) {

@@ -19,7 +19,7 @@ class PasswordResetController extends Controller
 {
     public function store(Request $request): JsonResponse
     {
-        $validated = $request->validate(['email' => ['required', 'email', 'max:255']]);
+        $validated = $request->validate(['email' => ['bail', 'required', 'string', 'max:255', 'email']]);
 
         try {
             Password::sendResetLink($validated);
@@ -36,9 +36,9 @@ class PasswordResetController extends Controller
     public function update(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'token' => ['required', 'string', 'max:255'],
-            'email' => ['required', 'email', 'max:255'],
-            'password' => ['required', 'confirmed', PasswordRule::min(12)->letters()->mixedCase()->numbers()],
+            'token' => ['bail', 'required', 'string', 'max:255'],
+            'email' => ['bail', 'required', 'string', 'max:255', 'email'],
+            'password' => ['bail', 'required', 'string', 'max:4096', 'confirmed', PasswordRule::min(12)->letters()->mixedCase()->numbers()],
         ]);
 
         // Lock the token row so concurrent submissions cannot reuse a valid token.

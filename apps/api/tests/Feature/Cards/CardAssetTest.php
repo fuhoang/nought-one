@@ -178,6 +178,23 @@ class CardAssetTest extends TestCase
         $this->assertDatabaseCount('card_assets', 0);
     }
 
+    public function test_incomplete_multipart_upload_returns_422_without_storing_a_file(): void
+    {
+        $disk = Storage::fake('card_assets');
+        $card = Card::factory()->create();
+        $image = UploadedFile::fake()->image('photo.png', 64, 64);
+        $incomplete = new UploadedFile($image->getPathname(), 'photo.png', 'image/png', UPLOAD_ERR_PARTIAL, true);
+
+        $response = $this->actingAs($card->user)->post($this->assetsUrl($card), [
+            'type' => 'avatar',
+            'file' => $incomplete,
+        ], ['Accept' => 'application/json']);
+
+        $response->assertUnprocessable()->assertJsonValidationErrors('file');
+        $this->assertDatabaseCount('card_assets', 0);
+        $this->assertSame([], $disk->allFiles());
+    }
+
     #[DataProvider('protectedFields')]
     public function test_storage_and_ownership_fields_cannot_be_supplied(string $field): void
     {
