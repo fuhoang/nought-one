@@ -5,15 +5,22 @@ namespace App\Http\Controllers\Auth;
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use Illuminate\Auth\Events\Registered;
+use Illuminate\Cache\RateLimiter;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rules\Password;
 use Throwable;
 
 class AuthController extends Controller
 {
+    private const LOGIN_ACCOUNT_MAX_FAILURES = 5;
+
+    private const LOGIN_ACCOUNT_WINDOW_SECONDS = 60;
+
     public function register(Request $request): JsonResponse
     {
         $validated = $request->validate([
@@ -60,20 +67,36 @@ class AuthController extends Controller
             'password' => ['bail', 'required', 'string', 'max:4096'],
         ]);
 
-        if (! Auth::attempt($credentials)) {
+        $identifier = Str::lower(trim($credentials['email']));
+        $key = 'login-account:'.hash('sha256', $identifier);
+        $cache = Cache::store('database');
+        $limiter = new RateLimiter($cache);
+
+        // Serialize the check and authentication so concurrent requests share the same failure budget.
+        $response = $cache->lock($key.':lock', 30)->get(function () use ($request, $credentials, $key, $limiter): JsonResponse {
+            if ($limiter->tooManyAttempts($key, self::LOGIN_ACCOUNT_MAX_FAILURES)) {
+                return $this->loginThrottled(max(1, $limiter->availableIn($key)));
+            }
+
+            if (! Auth::attempt($credentials)) {
+                $limiter->hit($key, self::LOGIN_ACCOUNT_WINDOW_SECONDS);
+
+                return response()->json(['message' => 'Invalid credentials.'], 422);
+            }
+
+            $limiter->clear($key);
+
+            $request->session()->regenerate();
+            $request->session()->put('auth_version', (int) Auth::user()->auth_version);
+            $request->session()->forget('password_hash_web');
+
             return response()->json([
-                'message' => 'Invalid credentials.',
-            ], 422);
-        }
+                'message' => 'Logged in successfully.',
+                'user' => Auth::user()->only('id', 'name', 'email'),
+            ]);
+        });
 
-        $request->session()->regenerate();
-        $request->session()->put('auth_version', (int) Auth::user()->auth_version);
-        $request->session()->forget('password_hash_web');
-
-        return response()->json([
-            'message' => 'Logged in successfully.',
-            'user' => Auth::user()->only('id', 'name', 'email'),
-        ]);
+        return $response === false ? $this->loginThrottled(1) : $response;
     }
 
     public function logout(Request $request): JsonResponse
@@ -86,5 +109,12 @@ class AuthController extends Controller
         return response()->json([
             'message' => 'Logged out successfully.',
         ]);
+    }
+
+    private function loginThrottled(int $retryAfter): JsonResponse
+    {
+        return response()->json([
+            'message' => 'Too many login attempts. Please try again later.',
+        ], 429, ['Retry-After' => (string) $retryAfter]);
     }
 }
